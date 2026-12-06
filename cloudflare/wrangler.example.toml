@@ -1,0 +1,28 @@
+name = "npn-kora-relay"
+main = "worker.mjs"
+compatibility_date = "2026-03-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "relay.neiropay.com", custom_domain = true }]
+
+[vars]
+PUBLIC_HOST = "relay.neiropay.com"
+ADMISSION = "wallet"
+LISTING_CACHE_MS = "15000"
+# Override via `wrangler secret put REGISTRY_RPC` to use a private Triton/Helius mainnet RPC.
+# Supports comma-separated HTTPS mainnet RPC fallback URLs.
+REGISTRY_RPC = "https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com"
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "OperatorRelay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OperatorRelay"]
+
+[[ratelimits]]
+name = "LIMIT"
+namespace_id = "883021"
+simple = { limit = 60, period = 60 }

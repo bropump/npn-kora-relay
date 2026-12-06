@@ -1,0 +1,124 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {generateKeyPairSync,sign} from 'node:crypto';
+import {registerHooks} from 'node:module';
+import {keybytes,keystring,recordAddress,attestationMessage,PROGRAM,MINT} from '../record.mjs';
+
+registerHooks({resolve(specifier,context,next) {
+  if (specifier==='cloudflare:workers') {
+    return {
+      url:'data:text/javascript,export class DurableObject{constructor(ctx,env){this.ctx=ctx;this.env=env;}}',
+      shortCircuit:true,
+    };
+  }
+  return next(specifier,context);
+}});
+
+const {default:worker,OperatorRelay,isListed,invalidateListing,resetListingCache}=await import('../cloudflare/worker.mjs');
+
+const {privateKey,publicKey}=generateKeyPairSync('ed25519');
+const payer=keystring(publicKey.export({format:'der',type:'spki'}).subarray(-32));
+const host='relay.neiropay.com';
+const origin='https://'+host;
+const publicUrl=origin+'/'+payer;
+const address=recordAddress(payer);
+const genesis='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
+
+function makeAccount(overrides={}) {
+  const terms=Buffer.from(JSON.stringify({v:6,operator:payer,payment:payer,url:publicUrl,mint:MINT,genesis,oracle:'Jupiter',price:{type:'free'},...overrides}));
+  const buf=Buffer.alloc(733);
+  buf[0]=1;keybytes(payer).copy(buf,1);buf.write('NEIRO069',33);
+  buf.writeUInt16LE(terms.length,41);terms.copy(buf,43);
+  sign(null,attestationMessage(address,genesis,terms),privateKey).copy(buf,43+terms.length);
+  return {owner:PROGRAM,executable:false,lamports:5992560,data:[buf.toString('base64'),'base64']};
+}
+
+test('Cloudflare Worker edge handles OPTIONS and unknown routes with 0 Solana RPC calls',async t=>{
+  resetListingCache();
+  let rpcCalls=0;
+  t.mock.method(globalThis,'fetch',async()=>{rpcCalls++;throw Error('unexpected RPC');});
+  const env={PUBLIC_HOST:host,ADMISSION:'wallet',LIMIT:{limit:async()=>({success:true})},RELAY:{idFromName:id=>id,get:()=>({fetch:()=>new Response('ok')})}};
+  assert.equal((await worker.fetch(new Request(publicUrl,{method:'OPTIONS'}),env)).status,204);
+  assert.equal((await worker.fetch(new Request(origin+'/bad-key',{method:'POST'}),env)).status,404);
+  assert.equal((await worker.fetch(new Request('https://wrong.example.com/'+payer,{method:'POST'}),env)).status,404);
+  assert.equal(rpcCalls,0);
+});
+
+test('Cloudflare Worker OperatorRelay: 0 idle/alarm RPC calls, coalescing, TTL cache, fallback RPC, and disconnect invalidation',async t=>{
+  resetListingCache();
+  let genesisCalls=0, accountCalls=0, listed=true, failPrimary=false;
+  t.mock.method(globalThis,'fetch',async (url,opts)=>{
+    if (failPrimary && String(url).includes('primary.invalid')) return new Response(null,{status:429});
+    await new Promise(r=>setTimeout(r,15));
+    const body=JSON.parse(opts.body);
+    if (body.method==='getGenesisHash') { genesisCalls++; return Response.json({jsonrpc:'2.0',id:1,result:genesis}); }
+    accountCalls++;
+    return Response.json({jsonrpc:'2.0',id:1,result:{context:{slot:99},value:listed?makeAccount():null}});
+  });
+
+  const env={
+    PUBLIC_HOST:host,
+    ADMISSION:'wallet',
+    LISTING_CACHE_MS:'5000',
+    REGISTRY_RPC:'https://primary.invalid,https://backup.invalid',
+  };
+
+  let attachment={ready:true,payments:true,operatorProof:true,payer,publicUrl};
+  let deserializeCount=0;
+  const ws={
+    readyState:1,
+    deserializeAttachment:()=>{deserializeCount++;return attachment;},
+    serializeAttachment:d=>{attachment=d;},
+    send(raw) {
+      const m=JSON.parse(raw);
+      relay.webSocketMessage(ws,JSON.stringify({type:'reply',ticket:m.ticket,body:{jsonrpc:'2.0',id:m.body.id,result:'ok'}}));
+    },
+    close(){},
+  };
+  const relay=new OperatorRelay({
+    getWebSockets:()=>[ws],
+    storage:{getAlarm:async()=>null,setAlarm:async()=>{}},
+  },env);
+
+  // 1. Alarm on idle ready socket makes 0 Solana RPC calls
+  await relay.alarm();
+  assert.equal(genesisCalls,0);
+  assert.equal(accountCalls,0);
+
+  // 2. Bootstrap method makes 0 Solana RPC calls
+  const bootRes=await relay.fetch(new Request(publicUrl,{method:'POST',body:JSON.stringify({jsonrpc:'2.0',id:1,method:'getPayerSigner',params:{}})}));
+  assert.equal(bootRes.status,200);
+  assert.equal(genesisCalls,0);
+  assert.equal(accountCalls,0);
+
+  // 3. 6 concurrent non-bootstrap calls coalesce into 1 getGenesisHash + 1 getAccountInfo
+  const burst=await Promise.all(Array.from({length:6},(_,i)=>relay.fetch(
+    new Request(publicUrl,{method:'POST',body:JSON.stringify({jsonrpc:'2.0',id:i+10,method:'estimateTransactionFee',params:{}})}),
+  )));
+  for (const res of burst) assert.equal(res.status,200);
+  assert.equal(genesisCalls,1);
+  assert.equal(accountCalls,1);
+
+  // 4. Subsequent call within TTL makes 0 additional RPC calls
+  const cachedRes=await relay.fetch(new Request(publicUrl,{method:'POST',body:JSON.stringify({jsonrpc:'2.0',id:20,method:'liveness',params:{}})}));
+  assert.equal(cachedRes.status,200);
+  assert.equal(accountCalls,1);
+
+  // 5. Disconnect immediately invalidates listing cache + fallback RPC works when primary 429s
+  relay.webSocketClose(ws);
+  failPrimary=true;
+  listed=false;
+  const removedRes=await relay.fetch(new Request(publicUrl,{method:'POST',body:JSON.stringify({jsonrpc:'2.0',id:21,method:'liveness',params:{}})}));
+  assert.equal(removedRes.status,404);
+  assert.equal(accountCalls,2);
+
+  // 6. Negative result is never cached
+  listed=true;
+  const restoredRes=await relay.fetch(new Request(publicUrl,{method:'POST',body:JSON.stringify({jsonrpc:'2.0',id:22,method:'liveness',params:{}})}));
+  assert.equal(restoredRes.status,200);
+  assert.equal(accountCalls,3);
+
+  invalidateListing(payer);
+  resetListingCache();
+  assert.ok(deserializeCount>0);
+});

@@ -19,6 +19,16 @@ relay.example.com {
 }
 ```
 
+## Cloudflare Workers deployment
+
+A zero-idle-RPC Cloudflare Worker + Durable Object (`OperatorRelay` with WebSocket Hibernation) is included in `cloudflare/`:
+
+1. Copy `cloudflare/wrangler.example.toml` to `cloudflare/wrangler.toml` and set `PUBLIC_HOST` / `routes`.
+2. Optionally set a private mainnet RPC secret (`wrangler secret put REGISTRY_RPC`). Comma-separated HTTPS mainnet RPC fallback URLs are supported.
+3. Run `cd cloudflare && wrangler deploy`.
+
+Idle connected operators make **0 Solana RPC calls** (no periodic listing alarms); finalized mainnet SPL Records are verified only on non-bootstrap client traffic with a 1-hour coalesced `getGenesisHash` cache, in-flight `getAccountInfo` deduplication, a short positive TTL cache (`LISTING_CACHE_MS`, default `15000`), and immediate invalidation on disconnect/reconnect.
+
 ## Operator protocol
 
 Open `wss://<host>/connect/<wallet>`. The server sends a fresh base64url challenge. Sign the byte 0xff followed by the UTF-8 bytes of `NeiroPayRelay/1\nhttps://<host>\n<wallet>\n<nonce>`. Send an auth frame with type, payer, base64 Ed25519 signature, and a boolean payments flag. Clients supporting the optional npnOperatorProof method can also send operatorProof=true. After a ready frame the server sends request frames with a ticket and JSON-RPC body. Respond with a reply frame carrying the ticket and JSON-RPC response.

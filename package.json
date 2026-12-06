@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node test/relay.mjs"
+    "test": "node test/relay.mjs && node --test test/cloudflare.test.mjs"
   },
   "dependencies": {
     "ws": "8.23.1"

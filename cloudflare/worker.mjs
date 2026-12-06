@@ -1,0 +1,373 @@
+import {DurableObject} from 'cloudflare:workers';
+import {keybytes,readRecord,recordAddress} from '../record.mjs';
+
+const GENESIS='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
+const DEFAULT_LISTING_CACHE_MS=15_000;
+const GENESIS_CACHE_MS=3_600_000;
+const MAX_RPC_BYTES=65_536;
+const enc=new TextEncoder();
+const dec=new TextDecoder();
+const bootstrap=new Set(['npnOperatorProof','getPayerSigner','getConfig','getVersion']);
+const methods=new Set([...bootstrap,'signTransaction','signAndSendTransaction','getBlockhash','getSupportedTokens','estimateTransactionFee','liveness']);
+
+const SEC_HEADERS={
+  'cache-control':'no-store',
+  'access-control-allow-origin':'*',
+  'x-content-type-options':'nosniff',
+  'strict-transport-security':'max-age=31536000; includeSubDomains',
+};
+const json=(body,status=200)=>Response.json(body,{status,headers:SEC_HEADERS});
+
+const genesisCache=new Map();     // rpcUrl -> untilMs
+const genesisInFlight=new Map();  // rpcUrl -> Promise<void>
+const listingCache=new Map();     // `${payer}\0${publicUrl}` -> untilMs (positive hits only)
+const listingInFlight=new Map();  // `${payer}\0${publicUrl}` -> Promise<boolean>
+
+export function invalidateListing(payer) {
+  const prefix=payer+'\0';
+  for (const key of listingCache.keys()) if (key.startsWith(prefix)) listingCache.delete(key);
+}
+
+export function resetListingCache() {
+  genesisCache.clear();
+  genesisInFlight.clear();
+  listingCache.clear();
+  listingInFlight.clear();
+}
+
+function parseCacheMs(raw,fallback=DEFAULT_LISTING_CACHE_MS) {
+  if (raw===undefined || raw===null || raw==='') return fallback;
+  const n=Number(raw);
+  return Number.isSafeInteger(n) && n>=0 && n<=300_000 ? n : fallback;
+}
+
+function parseRpcEndpoints(raw) {
+  const list=String(raw||'https://api.mainnet-beta.solana.com')
+    .split(',')
+    .map(s=>s.trim())
+    .filter(Boolean);
+  const valid=[];
+  for (const entry of list) {
+    try {
+      const u=new URL(entry);
+      if (u.protocol==='https:') valid.push(u.href);
+    } catch {}
+  }
+  if (!valid.length) throw Error('Configure HTTPS REGISTRY_RPC');
+  return valid;
+}
+
+async function readBoundedBytes(stream,limit) {
+  if (!stream) throw Error('Missing body');
+  const reader=stream.getReader();
+  const chunks=[];
+  let size=0;
+  try {
+    while (true) {
+      const {done,value}=await reader.read();
+      if (done) break;
+      size+=value.byteLength;
+      if (size>limit) { await reader.cancel(); throw Object.assign(Error('Request too large'),{status:413}); }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  if (chunks.length===1) return chunks[0];
+  const out=new Uint8Array(size);
+  let offset=0;
+  for (const c of chunks) { out.set(c,offset); offset+=c.byteLength; }
+  return out;
+}
+
+async function rpcCall(endpoint,method,params,fetcher) {
+  const res=await fetcher(endpoint,{
+    method:'POST',
+    redirect:'manual',
+    headers:{'content-type':'application/json','cache-control':'no-store'},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),
+    signal:AbortSignal.timeout(6000),
+  });
+  if (!res.ok) throw Error('Registry HTTP '+res.status);
+  const text=dec.decode(await readBoundedBytes(res.body,MAX_RPC_BYTES));
+  const reply=JSON.parse(text);
+  if (reply.error || reply.id!==1 || !Object.hasOwn(reply,'result')) throw Error('Incomplete registry response');
+  return reply.result;
+}
+
+async function ensureGenesis(endpoint,fetcher) {
+  const until=genesisCache.get(endpoint)||0;
+  if (Date.now()<until) return;
+  let pending=genesisInFlight.get(endpoint);
+  if (!pending) {
+    pending=(async()=>{
+      if (await rpcCall(endpoint,'getGenesisHash',[],fetcher)!==GENESIS) throw Error('Expected Solana mainnet');
+      genesisCache.set(endpoint,Date.now()+GENESIS_CACHE_MS);
+    })().finally(()=>{genesisInFlight.delete(endpoint);});
+    genesisInFlight.set(endpoint,pending);
+  }
+  return pending;
+}
+
+export async function isListed(env,payer,publicUrl,fetcher=fetch) {
+  const endpoints=parseRpcEndpoints(env.REGISTRY_RPC);
+  const cacheMs=parseCacheMs(env.LISTING_CACHE_MS,DEFAULT_LISTING_CACHE_MS);
+  const key=payer+'\0'+publicUrl;
+  const now=Date.now();
+  if (cacheMs>0) {
+    const until=listingCache.get(key);
+    if (until!==undefined) {
+      if (until>now) return true;
+      listingCache.delete(key);
+    }
+  }
+  const existing=listingInFlight.get(key);
+  if (existing) return existing;
+
+  const job=(async()=>{
+    const address=recordAddress(payer);
+    let lastError;
+    for (const endpoint of endpoints) {
+      try {
+        await ensureGenesis(endpoint,fetcher);
+        const result=await rpcCall(endpoint,'getAccountInfo',[address,{commitment:'finalized',encoding:'base64'}],fetcher);
+        if (!Number.isSafeInteger(result?.context?.slot) || !Object.hasOwn(result,'value')) throw Error('Incomplete registry response');
+        const account=result.value;
+        if (!account || !Number.isSafeInteger(account.lamports) || account.lamports<=0) {
+          listingCache.delete(key);
+          return false;
+        }
+        let ok=false;
+        try {
+          const listing=readRecord(address,account,GENESIS);
+          ok=listing.operator===payer && listing.payment===payer && listing.url===publicUrl;
+        } catch {
+          ok=false;
+        }
+        if (ok && cacheMs>0) {
+          if (listingCache.size>=16_384) {
+            const ts=Date.now();
+            for (const [k,u] of listingCache) if (u<=ts) listingCache.delete(k);
+            if (listingCache.size>=16_384) listingCache.delete(listingCache.keys().next().value);
+          }
+          listingCache.set(key,Date.now()+cacheMs);
+        } else {
+          listingCache.delete(key);
+        }
+        return ok;
+      } catch (err) {
+        lastError=err;
+      }
+    }
+    throw lastError || Error('Registry unavailable');
+  })().finally(()=>{listingInFlight.delete(key);});
+
+  listingInFlight.set(key,job);
+  return job;
+}
+
+function parseTarget(url,env) {
+  const host=env.PUBLIC_HOST||'relay.neiropay.com';
+  if (url.protocol!=='https:' || url.hostname!==host || url.search) return null;
+  const connect=url.pathname.startsWith('/connect/');
+  const match=connect
+    ? /^\/connect\/([1-9A-HJ-NP-Za-km-z]{32,44})\/?$/.exec(url.pathname)
+    : /^\/([1-9A-HJ-NP-Za-km-z]{32,44})\/?$/.exec(url.pathname);
+  if (!match) return null;
+  const payer=match[1];
+  try {
+    const key=keybytes(payer);
+    const publicEnrollment=(env.ADMISSION||'wallet')==='wallet';
+    if (!publicEnrollment) {
+      const allowed=new Set((env.OPERATORS||'').split(',').map(s=>s.trim()).filter(Boolean));
+      if (!allowed.has(payer)) return null;
+    }
+    return {payer,key,connect,origin:'https://'+host,publicUrl:'https://'+host+'/'+payer};
+  } catch {
+    return null;
+  }
+}
+
+export default {
+  async fetch(req,env) {
+    const url=new URL(req.url);
+    const target=parseTarget(url,env);
+    if (!target) return json({error:'Unknown operator'},404);
+    if (req.method==='OPTIONS' && !target.connect) {
+      return new Response(null,{status:204,headers:{
+        'access-control-allow-origin':'*',
+        'access-control-allow-methods':'POST, OPTIONS',
+        'access-control-allow-headers':'content-type',
+      }});
+    }
+    const isSocket=target.connect && req.method==='GET' && req.headers.get('Upgrade')?.toLowerCase()==='websocket';
+    if (!isSocket && (target.connect || req.method!=='POST')) return json({error:'Unknown route'},404);
+    if (env.LIMIT) {
+      const ip=req.headers.get('CF-Connecting-IP')||'unknown';
+      if (!(await env.LIMIT.limit({key:ip})).success) return json({error:'Rate limited'},429);
+    }
+    return env.RELAY.get(env.RELAY.idFromName(target.payer)).fetch(req);
+  },
+};
+
+export class OperatorRelay extends DurableObject {
+  constructor(ctx,env) {
+    super(ctx,env);
+    this.pending=new Map();
+  }
+
+  async fetch(req) {
+    const url=new URL(req.url);
+    const target=parseTarget(url,this.env);
+    if (!target) return json({error:'Unknown operator'},404);
+
+    if (target.connect && req.method==='GET' && req.headers.get('Upgrade')?.toLowerCase()==='websocket') {
+      const now=Date.now();
+      let openCount=0;
+      for (const w of this.ctx.getWebSockets()) {
+        const d=w.deserializeAttachment();
+        if (!d?.ready && now>(d?.until||0)) { w.close(1008,'Expired'); continue; }
+        if (w.readyState===1) openCount++;
+      }
+      if (openCount>=12) return json({error:'Busy'},429);
+      const pair=new WebSocketPair();
+      const ws=pair[1];
+      this.ctx.acceptWebSocket(ws);
+      const nonce=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
+        .replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
+      ws.serializeAttachment({
+        payer:target.payer,
+        origin:target.origin,
+        publicUrl:target.publicUrl,
+        nonce,
+        ready:false,
+        until:now+8000,
+      });
+      // Short handshake timeout alarm ONLY — zero periodic alarms after auth!
+      const nextAlarm=await this.ctx.storage.getAlarm();
+      if (nextAlarm===null || nextAlarm>now+8500) await this.ctx.storage.setAlarm(now+8500);
+      ws.send(JSON.stringify({type:'challenge',nonce}));
+      return new Response(null,{status:101,webSocket:pair[0]});
+    }
+
+    if (req.method!=='POST' || target.connect) return json({error:'Use JSON-RPC POST'},405);
+    if (Number(req.headers.get('content-length'))>64_000) return json({error:'Request too large'},413);
+    let body;
+    try {
+      const raw=await readBoundedBytes(req.body,64_000);
+      body=JSON.parse(dec.decode(raw));
+    } catch (err) {
+      if (err?.status===413) return json({error:'Request too large'},413);
+      return json({error:'Invalid JSON'},400);
+    }
+    if (!body || body.jsonrpc!=='2.0' || !methods.has(body.method) || !(Number.isSafeInteger(body.id) || typeof body.id==='string')) {
+      return json({jsonrpc:'2.0',id:body?.id??null,error:{code:-32601,message:'Unsupported Kora method'}},400);
+    }
+
+    let ws,attachment;
+    for (const w of this.ctx.getWebSockets()) {
+      const d=w.deserializeAttachment();
+      if (w.readyState===1 && d?.ready && d.publicUrl===target.publicUrl) {
+        ws=w;
+        attachment=d;
+        break;
+      }
+    }
+    if (!ws) return json({error:'Operator offline'},503);
+    if (body.method==='npnOperatorProof' && !attachment.operatorProof) {
+      return json({jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Operator proof method unavailable'}});
+    }
+    if (this.pending.size>=12) return json({error:'Operator busy'},429);
+
+    if (!bootstrap.has(body.method)) {
+      try {
+        if (!await isListed(this.env,target.payer,target.publicUrl,fetch)) {
+          return json({error:'No active mainnet listing'},404);
+        }
+      } catch (err) {
+        console.warn('Registry check failed',err?.message||err?.name);
+        return json({error:'Unable to verify mainnet listing'},503);
+      }
+    }
+
+    if (ws.readyState!==1) return json({error:'Operator disconnected'},503);
+    if ((body.method==='signTransaction' || body.method==='signAndSendTransaction') && !attachment.payments) {
+      return json({jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Public sponsorship is disabled on this operator'}});
+    }
+
+    const ticket=crypto.randomUUID();
+    return new Promise(resolve=>{
+      const done=reply=>{
+        clearTimeout(timer);
+        this.pending.delete(ticket);
+        resolve(reply?.jsonrpc==='2.0' && reply.id===body.id
+          ? json(reply)
+          : json({error:'Operator disconnected or timed out'},503));
+      };
+      const timer=setTimeout(()=>done(null),105_000);
+      this.pending.set(ticket,{done,ws});
+      try { ws.send(JSON.stringify({type:'request',ticket,body})); } catch { done(null); }
+    });
+  }
+
+  async webSocketMessage(ws,data) {
+    try {
+      if (typeof data!=='string' || data.length>262_144) throw Error();
+      const m=JSON.parse(data);
+      const d=ws.deserializeAttachment();
+      if (!d) throw Error();
+      if (!d.ready) {
+        if (Date.now()>d.until || m.type!=='auth' || m.payer!==d.payer || typeof m.signature!=='string' || m.signature.length!==88) throw Error();
+        const raw=keybytes(d.payer);
+        const key=await crypto.subtle.importKey('raw',raw,{name:'Ed25519'},false,['verify']);
+        const proof=enc.encode('\0NeiroPayRelay/1\n'+d.origin+'\n'+d.payer+'\n'+d.nonce);
+        proof[0]=255;
+        const valid=await crypto.subtle.verify('Ed25519',key,Uint8Array.from(atob(m.signature),c=>c.charCodeAt(0)),proof);
+        if (!valid) throw Error();
+        if (Date.now()>d.until || ws.readyState!==1) throw Error();
+        for (const other of this.ctx.getWebSockets()) {
+          if (other!==ws && other.deserializeAttachment()?.ready) {
+            other.serializeAttachment({ready:false,until:0,payer:d.payer});
+            other.close(1000,'Reconnected');
+          }
+        }
+        invalidateListing(d.payer);
+        ws.serializeAttachment({
+          ready:true,
+          payments:m.payments===true,
+          operatorProof:m.operatorProof===true,
+          payer:d.payer,
+          publicUrl:d.publicUrl,
+        });
+        ws.send(JSON.stringify({type:'ready'}));
+        return;
+      }
+      if (!d.publicUrl || m.type!=='reply') throw Error();
+      const pending=this.pending.get(m.ticket);
+      if (pending?.ws===ws) pending.done(m.body);
+    } catch {
+      ws.close(1008,'Message rejected');
+    }
+  }
+
+  // Only cleans up expired unauthenticated handshakes — ZERO Solana RPC calls while idle!
+  async alarm() {
+    const now=Date.now();
+    let next=Infinity;
+    for (const ws of this.ctx.getWebSockets()) {
+      const d=ws.deserializeAttachment();
+      if (d?.ready) continue;
+      if (now>(d?.until||0)) ws.close(1008,'Expired');
+      else if (ws.readyState===1) next=Math.min(next,d.until+1);
+    }
+    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
+  }
+
+  webSocketClose(ws) {
+    const d=ws.deserializeAttachment?.();
+    if (d?.payer) invalidateListing(d.payer);
+    for (const p of this.pending.values()) if (p.ws===ws) p.done(null);
+  }
+
+  webSocketError(ws) {
+    this.webSocketClose(ws);
+  }
+}
