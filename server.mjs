@@ -4,10 +4,24 @@ import {keybytes,readRecord,recordAddress} from './record.mjs';
 import {clientIP,json,rateLimiter,readBytes,serverFor} from './http.mjs';
 
 const genesis='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
+const DEFAULT_LISTING_CACHE_MS=15_000;
+const GENESIS_CACHE_MS=3_600_000;
 const bootstrap=new Set(['npnOperatorProof','getPayerSigner','getConfig','getVersion']);
 const methods=new Set([...bootstrap,'signTransaction','signAndSendTransaction','getBlockhash','getSupportedTokens','estimateTransactionFee','liveness']);
 
-async function listed(fetcher,upstream,payer,publicURL) {
+function parseCacheMs(raw, fallback) {
+  if (raw===undefined || raw==='') return fallback;
+  const n=Number(raw);
+  if (!Number.isSafeInteger(n) || n<0 || n>300_000) throw Error('Invalid LISTING_CACHE_MS');
+  return n;
+}
+
+function createListingChecker(fetcher, upstream, cacheMs=DEFAULT_LISTING_CACHE_MS) {
+  let genesisVerifiedUntil=0;
+  let genesisInFlight=null;
+  const cache=new Map();
+  const inFlight=new Map();
+
   async function rpc(method,params) {
     const res=await fetcher(upstream,{method:'POST',redirect:'error',headers:{'content-type':'application/json'},
       body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),signal:AbortSignal.timeout(6000)});
@@ -16,18 +30,77 @@ async function listed(fetcher,upstream,payer,publicURL) {
     if (reply.id!==1 || reply.error || !Object.hasOwn(reply,'result')) throw Error('Invalid RPC reply');
     return reply.result;
   }
-  if (await rpc('getGenesisHash',[]) !== genesis) throw Error('Wrong network');
-  const address=recordAddress(payer);
-  const account=await rpc('getAccountInfo',[address,{encoding:'base64',commitment:'finalized'}]);
-  if (!Number.isSafeInteger(account?.context?.slot) || !account.value || !Number.isSafeInteger(account.value.lamports) || account.value.lamports<=0) return false;
-  const record=readRecord(address,account.value,genesis);
-  return record.operator===payer && record.payment===payer && record.url===publicURL;
+
+  async function ensureGenesis() {
+    if (Date.now()<genesisVerifiedUntil) return;
+    if (!genesisInFlight) {
+      genesisInFlight=(async()=>{
+        if (await rpc('getGenesisHash',[]) !== genesis) throw Error('Wrong network');
+        genesisVerifiedUntil=Date.now()+GENESIS_CACHE_MS;
+      })().finally(()=>{genesisInFlight=null;});
+    }
+    return genesisInFlight;
+  }
+
+  function invalidate(payer) {
+    const prefix=payer+'\0';
+    for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
+  }
+
+  async function isListed(payer,publicURL) {
+    const key=payer+'\0'+publicURL;
+    const now=Date.now();
+    if (cacheMs>0) {
+      const until=cache.get(key);
+      if (until!==undefined) {
+        if (until>now) return true;
+        cache.delete(key);
+      }
+    }
+    const pending=inFlight.get(key);
+    if (pending) return pending;
+
+    const job=(async()=>{
+      await ensureGenesis();
+      const address=recordAddress(payer);
+      const account=await rpc('getAccountInfo',[address,{encoding:'base64',commitment:'finalized'}]);
+      if (!Number.isSafeInteger(account?.context?.slot) || !account.value || !Number.isSafeInteger(account.value.lamports) || account.value.lamports<=0) {
+        cache.delete(key);
+        return false;
+      }
+      let ok=false;
+      try {
+        const record=readRecord(address,account.value,genesis);
+        ok=record.operator===payer && record.payment===payer && record.url===publicURL;
+      } catch {
+        ok=false;
+      }
+      if (ok && cacheMs>0) {
+        if (cache.size>=16_384) {
+          const ts=Date.now();
+          for (const [k,u] of cache) if (u<=ts) cache.delete(k);
+          if (cache.size>=16_384) cache.delete(cache.keys().next().value);
+        }
+        cache.set(key,Date.now()+cacheMs);
+      } else {
+        cache.delete(key);
+      }
+      return ok;
+    })().finally(()=>{inFlight.delete(key);});
+
+    inFlight.set(key,job);
+    return job;
+  }
+
+  return {isListed,invalidate};
 }
 
 export function createRelay(env, fetcher=fetch) {
   const host=env.PUBLIC_HOST || 'relay.neiropay.com';
   const origin=new URL('https://'+host).origin;
   if (!host || origin!=='https://'+host || new URL(env.REGISTRY_RPC).protocol!=='https:') throw Error('Configure PUBLIC_HOST and HTTPS REGISTRY_RPC');
+  const listingCacheMs=parseCacheMs(env.LISTING_CACHE_MS, DEFAULT_LISTING_CACHE_MS);
+  const listing=createListingChecker(fetcher, env.REGISTRY_RPC, listingCacheMs);
   const operators=new Set((env.OPERATORS||'').split(',').map(p=>p.trim()).filter(Boolean));
   for (const payer of operators) keybytes(payer);
   const publicEnrollment=env.ADMISSION==='wallet';
@@ -63,7 +136,7 @@ export function createRelay(env, fetcher=fetch) {
     if (session.inFlight>=12) return json(res,429,{error:'Operator busy'});
     session.inFlight++;
     try {
-      if (!bootstrap.has(body.method) && !await listed(fetcher,env.REGISTRY_RPC,payer,origin+'/'+payer))
+      if (!bootstrap.has(body.method) && !await listing.isListed(payer,origin+'/'+payer))
         return json(res,404,{error:'No active mainnet listing'});
       if (sessions.get(payer)!==session || session.ws.readyState!==1) return json(res,503,{error:'Operator disconnected'});
       if (['signTransaction','signAndSendTransaction'].includes(body.method) && !session.payments)
@@ -103,7 +176,10 @@ export function createRelay(env, fetcher=fetch) {
         clearTimeout(timer);clearInterval(heartbeat);
         const remaining=slots.get(payer)-1;
         if (remaining) slots.set(payer,remaining); else slots.delete(payer);
-        if (sessions.get(payer)===session) sessions.delete(payer);
+        if (sessions.get(payer)===session) {
+          sessions.delete(payer);
+          listing.invalidate(payer);
+        }
         for (const finish of session.pending.values()) finish(null);
       });
       ws.on('message',(data,binary)=>{
@@ -119,7 +195,11 @@ export function createRelay(env, fetcher=fetch) {
             authenticated=true;
             session.payments=msg.payments===true;
             session.operatorProof=msg.operatorProof===true;
-            sessions.get(payer)?.ws.terminate();
+            const prev=sessions.get(payer);
+            if (prev) {
+              listing.invalidate(payer);
+              prev.ws.terminate();
+            }
             sessions.set(payer,session);
             return ws.send(JSON.stringify({type:'ready'}));
           }
@@ -130,6 +210,7 @@ export function createRelay(env, fetcher=fetch) {
       ws.send(JSON.stringify({type:'challenge',nonce}));
     });
   });
+  server.invalidateListing=payer=>listing.invalidate(payer);
   return server;
 }
 
