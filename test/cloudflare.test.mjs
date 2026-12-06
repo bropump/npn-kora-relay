@@ -99,10 +99,12 @@ test('Cloudflare Worker OperatorRelay: 0 idle/alarm RPC calls, coalescing, TTL c
   assert.equal(genesisCalls,1);
   assert.equal(accountCalls,1);
 
-  // 4. Subsequent call within TTL makes 0 additional RPC calls
+  // 4. Subsequent call within TTL makes 0 additional RPC calls AND 0 deserializeAttachment calls (RAM-cached active socket!)
+  const beforeCachedDeserialize=deserializeCount;
   const cachedRes=await relay.fetch(new Request(publicUrl,{method:'POST',body:JSON.stringify({jsonrpc:'2.0',id:20,method:'liveness',params:{}})}));
   assert.equal(cachedRes.status,200);
   assert.equal(accountCalls,1);
+  assert.equal(deserializeCount,beforeCachedDeserialize,'hot path must use RAM-cached socket without deserializeAttachment');
 
   // 5. Disconnect immediately invalidates listing cache + fallback RPC works when primary 429s
   relay.webSocketClose(ws);

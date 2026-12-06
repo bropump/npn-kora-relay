@@ -9,7 +9,7 @@ routes = [{ pattern = "relay.neiropay.com", custom_domain = true }]
 [vars]
 PUBLIC_HOST = "relay.neiropay.com"
 ADMISSION = "wallet"
-LISTING_CACHE_MS = "30000"
+LISTING_CACHE_MS = "60000"
 # Required: set your private HTTPS Solana mainnet RPC (e.g. Triton) as a Worker secret:
 #   wrangler secret put REGISTRY_RPC
 

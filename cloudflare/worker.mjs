@@ -2,7 +2,7 @@ import {DurableObject} from 'cloudflare:workers';
 import {keybytes,readRecord,recordAddress} from '../record.mjs';
 
 const GENESIS='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
-const DEFAULT_LISTING_CACHE_MS=30_000;
+const DEFAULT_LISTING_CACHE_MS=60_000;
 const STALE_GRACE_MS=120_000;
 const GENESIS_CACHE_MS=3_600_000;
 const MAX_RPC_BYTES=65_536;
@@ -83,6 +83,7 @@ async function rpcCall(endpoint,method,params,fetcher) {
   const res=await fetcher(endpoint,{
     method:'POST',
     redirect:'manual',
+    keepalive:true,
     headers:{'content-type':'application/json','cache-control':'no-store'},
     body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),
     signal:AbortSignal.timeout(6000),
@@ -231,6 +232,25 @@ export class OperatorRelay extends DurableObject {
   constructor(ctx,env) {
     super(ctx,env);
     this.pending=new Map();
+    this.activeWs=null;
+    this.activeAttachment=null;
+  }
+
+  getActiveSession(publicUrl) {
+    if (this.activeWs && this.activeWs.readyState===1 && this.activeAttachment?.ready && this.activeAttachment.publicUrl===publicUrl) {
+      return {ws:this.activeWs,attachment:this.activeAttachment};
+    }
+    this.activeWs=null;
+    this.activeAttachment=null;
+    for (const w of this.ctx.getWebSockets()) {
+      const d=w.deserializeAttachment();
+      if (w.readyState===1 && d?.ready && d.publicUrl===publicUrl) {
+        this.activeWs=w;
+        this.activeAttachment=d;
+        return {ws:w,attachment:d};
+      }
+    }
+    return null;
   }
 
   async fetch(req) {
@@ -281,16 +301,9 @@ export class OperatorRelay extends DurableObject {
       return json({jsonrpc:'2.0',id:body?.id??null,error:{code:-32601,message:'Unsupported Kora method'}},400);
     }
 
-    let ws,attachment;
-    for (const w of this.ctx.getWebSockets()) {
-      const d=w.deserializeAttachment();
-      if (w.readyState===1 && d?.ready && d.publicUrl===target.publicUrl) {
-        ws=w;
-        attachment=d;
-        break;
-      }
-    }
-    if (!ws) return json({error:'Operator offline'},503);
+    const active=this.getActiveSession(target.publicUrl);
+    if (!active) return json({error:'Operator offline'},503);
+    const {ws,attachment}=active;
     if (body.method==='npnOperatorProof' && !attachment.operatorProof) {
       return json({jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Operator proof method unavailable'}});
     }
@@ -331,6 +344,13 @@ export class OperatorRelay extends DurableObject {
     try {
       if (typeof data!=='string' || data.length>262_144) throw Error();
       const m=JSON.parse(data);
+      // Fast path for replies on the active RAM-cached socket (0 deserializeAttachment calls)
+      if (ws===this.activeWs && this.activeAttachment?.ready) {
+        if (m.type!=='reply') throw Error();
+        const pending=this.pending.get(m.ticket);
+        if (pending?.ws===ws) pending.done(m.body);
+        return;
+      }
       const d=ws.deserializeAttachment();
       if (!d) throw Error();
       if (!d.ready) {
@@ -342,24 +362,35 @@ export class OperatorRelay extends DurableObject {
         const valid=await crypto.subtle.verify('Ed25519',key,Uint8Array.from(atob(m.signature),c=>c.charCodeAt(0)),proof);
         if (!valid) throw Error();
         if (Date.now()>d.until || ws.readyState!==1) throw Error();
+        let hasPendingHandshake=false;
         for (const other of this.ctx.getWebSockets()) {
-          if (other!==ws && other.deserializeAttachment()?.ready) {
+          if (other===ws) continue;
+          const od=other.deserializeAttachment();
+          if (od?.ready) {
             other.serializeAttachment({ready:false,until:0,payer:d.payer});
             other.close(1000,'Reconnected');
+          } else if (other.readyState===1) {
+            hasPendingHandshake=true;
           }
         }
         invalidateListing(d.payer);
-        ws.serializeAttachment({
+        const readyAttachment={
           ready:true,
           payments:m.payments===true,
           operatorProof:m.operatorProof===true,
           payer:d.payer,
           publicUrl:d.publicUrl,
-        });
+        };
+        ws.serializeAttachment(readyAttachment);
+        this.activeWs=ws;
+        this.activeAttachment=readyAttachment;
+        if (!hasPendingHandshake && this.ctx.storage?.deleteAlarm) await this.ctx.storage.deleteAlarm();
         ws.send(JSON.stringify({type:'ready'}));
         return;
       }
       if (!d.publicUrl || m.type!=='reply') throw Error();
+      this.activeWs=ws;
+      this.activeAttachment=d;
       const pending=this.pending.get(m.ticket);
       if (pending?.ws===ws) pending.done(m.body);
     } catch {
@@ -381,8 +412,12 @@ export class OperatorRelay extends DurableObject {
   }
 
   webSocketClose(ws) {
-    const d=ws.deserializeAttachment?.();
-    if (d?.payer) invalidateListing(d.payer);
+    const payer=(ws===this.activeWs ? this.activeAttachment?.payer : null) || ws.deserializeAttachment?.()?.payer;
+    if (ws===this.activeWs) {
+      this.activeWs=null;
+      this.activeAttachment=null;
+    }
+    if (payer) invalidateListing(payer);
     for (const p of this.pending.values()) if (p.ws===ws) p.done(null);
   }
 
