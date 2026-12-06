@@ -122,3 +122,61 @@ test('Cloudflare Worker OperatorRelay: 0 idle/alarm RPC calls, coalescing, TTL c
   resetListingCache();
   assert.ok(deserializeCount>0);
 });
+
+test('Cloudflare Worker isListed prefers REGISTRY service binding, fails over on 429/5xx, and serves stale grace only for transient errors',async t=>{
+  resetListingCache();
+  let serviceCalls=0, primaryCalls=0, backupCalls=0;
+  let serviceOk=true, serviceThrows=false, primary429=false, backup503=false;
+  const fetcher=async (url,opts)=>{
+    const u=String(url);
+    if (u.includes('primary.invalid')) {
+      primaryCalls++;
+      if (primary429) return new Response(null,{status:429});
+    } else if (u.includes('backup.invalid')) {
+      backupCalls++;
+      if (backup503) return new Response(null,{status:503});
+    }
+    const body=JSON.parse(opts.body);
+    if (body.method==='getGenesisHash') return Response.json({jsonrpc:'2.0',id:1,result:genesis});
+    return Response.json({jsonrpc:'2.0',id:1,result:{context:{slot:100},value:makeAccount()}});
+  };
+
+  const env={
+    LISTING_CACHE_MS:'50',
+    REGISTRY_RPC:'https://primary.invalid,https://backup.invalid',
+    REGISTRY:{
+      publicListed:async (p,u)=>{
+        serviceCalls++;
+        assert.equal(p,payer);
+        assert.equal(u,publicUrl);
+        if (serviceThrows) throw Error('service busy');
+        return serviceOk;
+      },
+    },
+  };
+
+  // 1. Primary service binding succeeds with 0 public RPC calls
+  assert.equal(await isListed(env,payer,publicUrl,fetcher),true);
+  assert.equal(serviceCalls,1);
+  assert.equal(primaryCalls,0);
+
+  // 2. Service throws + primary 429s -> fails over cleanly to backup RPC
+  await new Promise(r=>setTimeout(r,60));
+  serviceThrows=true;
+  primary429=true;
+  assert.equal(await isListed(env,payer,publicUrl,fetcher),true);
+  assert.equal(primaryCalls,1);
+  assert.ok(backupCalls>=1);
+
+  // 3. All upstreams transiently fail (service throws + primary 429 + backup 503) -> serves stale grace for already-verified listing
+  await new Promise(r=>setTimeout(r,60));
+  backup503=true;
+  assert.equal(await isListed(env,payer,publicUrl,fetcher),true);
+
+  // 4. Confirmed removal (serviceOk=false) immediately rejects with false (never masked by grace)
+  await new Promise(r=>setTimeout(r,60));
+  serviceThrows=false;
+  serviceOk=false;
+  assert.equal(await isListed(env,payer,publicUrl,fetcher),false);
+  resetListingCache();
+});

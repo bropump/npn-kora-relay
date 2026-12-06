@@ -2,7 +2,8 @@ import {DurableObject} from 'cloudflare:workers';
 import {keybytes,readRecord,recordAddress} from '../record.mjs';
 
 const GENESIS='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
-const DEFAULT_LISTING_CACHE_MS=15_000;
+const DEFAULT_LISTING_CACHE_MS=30_000;
+const STALE_GRACE_MS=120_000;
 const GENESIS_CACHE_MS=3_600_000;
 const MAX_RPC_BYTES=65_536;
 const enc=new TextEncoder();
@@ -42,7 +43,7 @@ function parseCacheMs(raw,fallback=DEFAULT_LISTING_CACHE_MS) {
 }
 
 function parseRpcEndpoints(raw) {
-  const list=String(raw||'https://api.mainnet-beta.solana.com')
+  const list=String(raw||'')
     .split(',')
     .map(s=>s.trim())
     .filter(Boolean);
@@ -108,23 +109,42 @@ async function ensureGenesis(endpoint,fetcher) {
 }
 
 export async function isListed(env,payer,publicUrl,fetcher=fetch) {
-  const endpoints=parseRpcEndpoints(env.REGISTRY_RPC);
   const cacheMs=parseCacheMs(env.LISTING_CACHE_MS,DEFAULT_LISTING_CACHE_MS);
   const key=payer+'\0'+publicUrl;
   const now=Date.now();
-  if (cacheMs>0) {
-    const until=listingCache.get(key);
-    if (until!==undefined) {
-      if (until>now) return true;
-      listingCache.delete(key);
-    }
-  }
+  const cached=cacheMs>0 ? listingCache.get(key) : undefined;
+  if (cached && cached.until>now) return true;
   const existing=listingInFlight.get(key);
   if (existing) return existing;
 
+  const storePositive=()=>{
+    if (cacheMs<=0) return;
+    if (listingCache.size>=16_384) {
+      const ts=Date.now();
+      for (const [k,v] of listingCache) if (v.staleUntil<=ts) listingCache.delete(k);
+      if (listingCache.size>=16_384) listingCache.delete(listingCache.keys().next().value);
+    }
+    const ts=Date.now();
+    listingCache.set(key,{until:ts+cacheMs,staleUntil:ts+cacheMs+STALE_GRACE_MS});
+  };
+
   const job=(async()=>{
-    const address=recordAddress(payer);
     let lastError;
+
+    // 1. Prefer private Cloudflare Service Binding (paid Triton mainnet RPC, zero public 429s)
+    if (env.REGISTRY?.publicListed) {
+      try {
+        const ok=(await env.REGISTRY.publicListed(payer,publicUrl))===true;
+        if (ok) storePositive(); else listingCache.delete(key);
+        return ok;
+      } catch (err) {
+        lastError=err;
+      }
+    }
+
+    // 2. Configured HTTPS Solana mainnet RPC (e.g. Triton via REGISTRY_RPC / TRITON_MAINNET_RPC secret)
+    const endpoints=parseRpcEndpoints(env.TRITON_MAINNET_RPC || env.REGISTRY_RPC);
+    const address=recordAddress(payer);
     for (const endpoint of endpoints) {
       try {
         await ensureGenesis(endpoint,fetcher);
@@ -142,21 +162,20 @@ export async function isListed(env,payer,publicUrl,fetcher=fetch) {
         } catch {
           ok=false;
         }
-        if (ok && cacheMs>0) {
-          if (listingCache.size>=16_384) {
-            const ts=Date.now();
-            for (const [k,u] of listingCache) if (u<=ts) listingCache.delete(k);
-            if (listingCache.size>=16_384) listingCache.delete(listingCache.keys().next().value);
-          }
-          listingCache.set(key,Date.now()+cacheMs);
-        } else {
-          listingCache.delete(key);
-        }
+        if (ok) storePositive(); else listingCache.delete(key);
         return ok;
       } catch (err) {
         lastError=err;
       }
     }
+
+    // 3. Stale-while-revalidate grace ONLY for transient RPC transport/429/5xx errors
+    //    when this operator already had a verified positive listing (never for confirmed removals).
+    if (cached && cached.staleUntil>Date.now()) {
+      console.warn('Registry RPC transient failure; serving positive listing within grace window');
+      return true;
+    }
+    listingCache.delete(key);
     throw lastError || Error('Registry unavailable');
   })().finally(()=>{listingInFlight.delete(key);});
 

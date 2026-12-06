@@ -9,10 +9,9 @@ routes = [{ pattern = "relay.neiropay.com", custom_domain = true }]
 [vars]
 PUBLIC_HOST = "relay.neiropay.com"
 ADMISSION = "wallet"
-LISTING_CACHE_MS = "15000"
-# Override via `wrangler secret put REGISTRY_RPC` to use a private Triton/Helius mainnet RPC.
-# Supports comma-separated HTTPS mainnet RPC fallback URLs.
-REGISTRY_RPC = "https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com"
+LISTING_CACHE_MS = "30000"
+# Required: set your private HTTPS Solana mainnet RPC (e.g. Triton) as a Worker secret:
+#   wrangler secret put REGISTRY_RPC
 
 [[durable_objects.bindings]]
 name = "RELAY"
