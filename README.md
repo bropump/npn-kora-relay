@@ -1,0 +1,26 @@
+# NPN Kora Relay
+
+Run a public HTTPS relay for wallet-authenticated Kora operators. One Node.js process holds the outbound operator WebSockets in memory. The relay uses no database, Cloudflare account or Durable Objects. Customer apps use stock Kora JSON-RPC.
+
+## Host a relay
+
+1. Use Node 24.2 or newer. Run `npm ci` and `npm test`.
+2. Copy `.env.example` to `.env`. Set `PUBLIC_HOST` to your public hostname and `REGISTRY_RPC` to your HTTPS Solana mainnet RPC. Keep provider credentials on the server. In allowlist mode, add comma-separated operator wallet public keys to `OPERATORS`. Setting `ADMISSION=wallet` lets any wallet authenticate for bootstrap metadata. Both modes check a finalized, wallet-signed NPN listing for the exact hostname and wallet before forwarding quotes or sponsorship requests.
+3. Run `node --env-file=.env server.mjs` as a supervised service. It listens on 127.0.0.1:8787. Point your TLS reverse proxy at this listener. Preserve the Host header and WebSocket upgrades, and overwrite X-Real-IP at the trusted proxy. Use one process per public hostname so requests reach the live operator sockets.
+4. Give operators your HTTPS origin, for example `https://relay.example.com`. Each operator chooses it in a compatible NPN operator app. Its public Kora endpoint is `https://relay.example.com/<wallet>`. Registering that endpoint and leaving a previous relay are operator decisions.
+
+Example Caddy configuration:
+
+```caddyfile
+relay.example.com {
+    reverse_proxy 127.0.0.1:8787 {
+        header_up X-Real-IP {remote_host}
+    }
+}
+```
+
+## Operator protocol
+
+Open `wss://<host>/connect/<wallet>`. The server sends a fresh base64url challenge. Sign the byte 0xff followed by the UTF-8 bytes of `NeiroPayRelay/1\nhttps://<host>\n<wallet>\n<nonce>`. Send an auth frame with type, payer, base64 Ed25519 signature, and a boolean payments flag. Clients supporting the optional npnOperatorProof method can also send operatorProof=true. After a ready frame the server sends request frames with a ticket and JSON-RPC body. Respond with a reply frame carrying the ticket and JSON-RPC response.
+
+The relay can see public Kora traffic. Its endpoint authenticates wallet control. Membership alone provides no hardware attestation or access to a private upstream RPC gateway. The source includes session, size and rate limits. Hosting and upstream RPC usage depend on traffic.
