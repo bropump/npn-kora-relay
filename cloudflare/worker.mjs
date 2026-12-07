@@ -213,7 +213,7 @@ export default {
     const target=parseTarget(url,env);
     if (!target) return json({error:'Unknown operator'},404);
     if (req.method==='GET' && !target.connect) {
-      try { parseRpcEndpoints(env.REGISTRY_RPC || env.TRITON_MAINNET_RPC); }
+      try { if (!env.PERSONAL) parseRpcEndpoints(env.REGISTRY_RPC || env.TRITON_MAINNET_RPC); }
       catch { return json({error:'Configure the REGISTRY_RPC secret in Cloudflare'},503); }
       return json({protocol:'npn-relay/1',operator:target.payer});
     }
@@ -317,7 +317,10 @@ export class OperatorRelay extends DurableObject {
 
     if (!bootstrap.has(body.method)) {
       try {
-        if (!await isListed(this.env,target.payer,target.publicUrl,fetch)) {
+        const listed = this.env.PERSONAL
+          ? await this.personalListing(target,ws)
+          : await isListed(this.env,target.payer,target.publicUrl,fetch);
+        if (!listed) {
           return json({error:'No active mainnet listing'},404);
         }
       } catch (err) {
@@ -331,6 +334,36 @@ export class OperatorRelay extends DurableObject {
       return json({jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Public sponsorship is disabled on this operator'}});
     }
 
+    return this.forward(ws,body);
+  }
+
+  async personalListing(target,ws) {
+    const cached=this.listingCheck;
+    if (cached?.ws===ws && cached.until>Date.now()) return cached.result;
+    // Query only this wallet's finalized record through the already authenticated operator.
+    const result=(async()=>{
+      const reply=await this.forward(ws,{jsonrpc:'2.0',id:crypto.randomUUID(),method:'npnReadListing',params:{}},12_000);
+      const body=await reply.json();
+      if (!reply.ok || body.error || !Object.hasOwn(body,'result')) throw Error('Listing unavailable');
+      if (body.result===null) return false;
+      const acct=body.result;
+      if (!Number.isSafeInteger(acct.lamports) || acct.lamports<=0) return false;
+      const listing=readRecord(recordAddress(target.payer),acct,GENESIS);
+      return listing.operator===target.payer && listing.payment===target.payer && listing.url===target.publicUrl;
+    })();
+    const entry={ws,until:Date.now()+15_000,result};
+    this.listingCheck=entry;
+    try {
+      const ok=await result;
+      entry.until=Date.now()+(ok ? 30_000 : 3_000);
+      return ok;
+    } catch (e) {
+      if (this.listingCheck===entry) this.listingCheck=null;
+      throw e;
+    }
+  }
+
+  forward(ws,body,timeout=105_000) {
     const ticket=crypto.randomUUID();
     return new Promise(resolve=>{
       const done=reply=>{
@@ -340,7 +373,7 @@ export class OperatorRelay extends DurableObject {
           ? json(reply)
           : json({error:'Operator disconnected or timed out'},503));
       };
-      const timer=setTimeout(()=>done(null),105_000);
+      const timer=setTimeout(()=>done(null),timeout);
       this.pending.set(ticket,{done,ws});
       try { ws.send(JSON.stringify({type:'request',ticket,body})); } catch { done(null); }
     });

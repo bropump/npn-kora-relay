@@ -1,22 +1,23 @@
-name = "npn-kora-relay"
-main = "cloudflare/worker.mjs"
+name = "npn-personal-tunnel"
+main = "cloudflare/personal.mjs"
 compatibility_date = "2026-03-01"
 compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 preview_urls = false
 
-[vars]
-OPERATORS = ""
-
 [[durable_objects.bindings]]
 name = "RELAY"
 class_name = "OperatorRelay"
 
+[[durable_objects.bindings]]
+name = "OWNER"
+class_name = "PersonalOwner"
+
 [[migrations]]
-tag = "v1"
-new_sqlite_classes = ["OperatorRelay"]
+tag = "personal-v1"
+new_sqlite_classes = ["PersonalOwner", "OperatorRelay"]
 
 [[ratelimits]]
 name = "LIMIT"
-namespace_id = "883021"
-simple = { limit = 60, period = 60 }
+namespace_id = "883024"
+simple = { limit = 120, period = 60 }

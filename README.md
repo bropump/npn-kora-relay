@@ -6,7 +6,11 @@ Run a public HTTPS relay for wallet-authenticated Kora operators. One Node.js pr
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/bropump/npn-kora-relay/tree/cloudflare-setup)
 
-Sign in to Cloudflare, connect your Git provider, and enter your public NPN operator wallet address in OPERATORS and your HTTPS Solana mainnet RPC in REGISTRY_RPC. Deploy and copy the resulting workers.dev URL into the NPN terminal. Over SSH, open the deployment link in a browser on your own computer. Fund and list the operator through NPN. The relay verifies the signed listing before forwarding quotes and sponsorship requests. The operator wallet stays on the device.
+In NPN Kora Settings select **Get a public tunnel with Cloudflare**. Sign in, connect your Git provider if prompted, and deploy. Cloudflare's deploy log prints a private setup link valid for 30 minutes. On Seeker, open that link and tap **Open in NPN Kora**, then **Connect**. On a terminal, paste the link in the setup dialog and press Enter. Over SSH, use any browser for the Cloudflare step. Publish the resulting URL through the app’s network listing action.
+
+Treat the setup link like a one-time invitation. Whoever holds it before pairing can claim the new deployment. Only share it with the intended operator. The first successful pairing fixes one public wallet in Durable Object storage. Deploying again issues a fresh invitation for an unpaired Worker and preserves the owner of a paired Worker. Use a separate Worker for each wallet. A paired wallet can also reconnect using just its workers.dev origin.
+
+The operator opens an outbound authenticated WebSocket. A personal Worker reads only the operator’s finalized listing through that socket and verifies its signature, wallet, and exact URL. It trusts the paired operator’s RPC view of mainnet. The RPC URL and its credentials stay with the operator. Public clients can independently check the on-chain listing.
 
 ## Host a relay
 

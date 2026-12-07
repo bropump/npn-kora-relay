@@ -194,3 +194,53 @@ test('personal relay setup accepts only its operator on a workers.dev hostname',
   assert.equal((await get('https://unrelated.example/'+payer,env)).status,404);
   assert.equal((await get(personal+'/'+payer,{...env,PUBLIC_HOST:'relay.example.org'})).status,404);
 });
+
+test('personal Worker pins one wallet across deployments and rejects other owners on every route', async () => {
+  const {default:personal,PersonalOwner}=await import('../cloudflare/personal.mjs');
+  const storage=new Map();
+  storage.transaction=fn=>fn(storage);
+  storage.put=storage.set.bind(storage);
+  const object=new PersonalOwner({storage});
+  const owner={fetch:(url,opts)=>object.fetch(new Request(url,opts))};
+  const origin='https://npn-personal-tunnel.alice.workers.dev';
+  const code='b'.repeat(64), bad='c'.repeat(64);
+  const {createHash}=await import('node:crypto');
+  const env={OWNER:{idFromName:()=>1,get:()=>owner},PAIR_HASH:createHash('sha256').update(code).digest('hex'),
+    PAIR_UNTIL:Date.now()+10000,LIMIT:{limit:async()=>({success:true})}};
+  const other=keystring(generateKeyPairSync('ed25519').publicKey.export({format:'der',type:'spki'}).subarray(-32));
+  const get=(path,opts,bindings=env)=>personal.fetch(new Request(origin+path,opts),bindings);
+  const pair=(wallet,token,bindings)=>get('/pair',{method:'POST',headers:{Authorization:'Bearer '+token,'NPN-Operator':wallet}},bindings);
+  assert.equal((await get('/'+payer)).status,404);
+  assert.equal((await pair(payer,bad)).status,403);
+  assert.equal((await pair(payer,code,{...env,PAIR_UNTIL:1})).status,403);
+  assert.equal((await pair(payer,code)).status,200);
+  assert.equal((await pair(payer,code)).status,200);
+  assert.equal((await pair(other,code)).status,409);
+  assert.equal((await get('/'+other)).status,404);
+  assert.equal((await get('/connect/'+other,{headers:{Upgrade:'websocket'}})).status,404);
+  assert.equal((await get('/'+payer,{method:'GET'},{...env,PAIR_HASH:'',PAIR_UNTIL:0})).status,200);
+  assert.equal((await get('/pair',{method:'POST'},{...env,OWNER_WALLET:payer})).status,409);
+});
+
+test('personal relay verifies the exact signed listing and exposes no general registry RPC',async()=>{
+  const {OperatorRelay:PersonalRelay}=await import('../cloudflare/personal.mjs');
+  const origin='https://npn-personal-tunnel.alice.workers.dev', publicUrl=origin+'/'+payer;
+  const attachment={payer,publicUrl,ready:true,payments:true};
+  let account=null,calls=[];
+  const ws={readyState:1,deserializeAttachment:()=>attachment,send(raw){
+    const {ticket,body}=JSON.parse(raw);calls.push(body.method);
+    const result=body.method==='npnReadListing'?account:'forwarded';
+    relay.webSocketMessage(ws,JSON.stringify({type:'reply',ticket,body:{jsonrpc:'2.0',id:body.id,result}}));
+  }};
+  const relay=new PersonalRelay({getWebSockets:()=>[ws]}, {});
+  const req=method=>relay.fetch(new Request(publicUrl,{method:'POST',body:JSON.stringify({id:1,jsonrpc:'2.0',method})}));
+  assert.equal((await req('npnReadListing')).status,400);
+  assert.equal((await req('estimateTransactionFee')).status,404);
+  assert.deepEqual(calls,['npnReadListing']);
+  relay.listingCheck=null;account=makeAccount();
+  assert.equal((await req('estimateTransactionFee')).status,404);
+  relay.listingCheck=null;account=makeAccount({url:publicUrl});calls=[];
+  assert.equal((await (await req('estimateTransactionFee')).json()).result,'forwarded');
+  assert.equal((await (await req('getBlockhash')).json()).result,'forwarded');
+  assert.deepEqual(calls,['npnReadListing','estimateTransactionFee','getBlockhash']);
+});
