@@ -1,0 +1,22 @@
+name = "npn-kora-relay"
+main = "cloudflare/worker.mjs"
+compatibility_date = "2026-03-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[vars]
+OPERATORS = ""
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "OperatorRelay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OperatorRelay"]
+
+[[ratelimits]]
+name = "LIMIT"
+namespace_id = "883021"
+simple = { limit = 60, period = 60 }

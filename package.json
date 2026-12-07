@@ -12,5 +12,15 @@
   },
   "dependencies": {
     "ws": "8.23.1"
+  },
+  "cloudflare": {
+    "bindings": {
+      "OPERATORS": {
+        "description": "Paste the public operator wallet address shown in NPN Kora. Only wallets in this comma-separated list may connect."
+      },
+      "REGISTRY_RPC": {
+        "description": "Your private HTTPS Solana mainnet RPC URL. Cloudflare stores this value as a Worker secret."
+      }
+    }
   }
 }

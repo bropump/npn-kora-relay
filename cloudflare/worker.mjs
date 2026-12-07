@@ -185,7 +185,8 @@ export async function isListed(env,payer,publicUrl,fetcher=fetch) {
 }
 
 function parseTarget(url,env) {
-  const host=env.PUBLIC_HOST||'relay.neiropay.com';
+  // Cloudflare routes the deployed workers.dev hostname to this Worker.
+  const host=env.PUBLIC_HOST || (/^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url.hostname) ? url.hostname : '');
   if (url.protocol!=='https:' || url.hostname!==host || url.search) return null;
   const connect=url.pathname.startsWith('/connect/');
   const match=connect
@@ -195,7 +196,7 @@ function parseTarget(url,env) {
   const payer=match[1];
   try {
     const key=keybytes(payer);
-    const publicEnrollment=(env.ADMISSION||'wallet')==='wallet';
+    const publicEnrollment=env.ADMISSION==='wallet';
     if (!publicEnrollment) {
       const allowed=new Set((env.OPERATORS||'').split(',').map(s=>s.trim()).filter(Boolean));
       if (!allowed.has(payer)) return null;
@@ -211,6 +212,11 @@ export default {
     const url=new URL(req.url);
     const target=parseTarget(url,env);
     if (!target) return json({error:'Unknown operator'},404);
+    if (req.method==='GET' && !target.connect) {
+      try { parseRpcEndpoints(env.REGISTRY_RPC || env.TRITON_MAINNET_RPC); }
+      catch { return json({error:'Configure the REGISTRY_RPC secret in Cloudflare'},503); }
+      return json({protocol:'npn-relay/1',operator:target.payer});
+    }
     if (req.method==='OPTIONS' && !target.connect) {
       return new Response(null,{status:204,headers:{
         'access-control-allow-origin':'*',

@@ -182,3 +182,15 @@ test('Cloudflare Worker isListed prefers REGISTRY service binding, fails over on
   assert.equal(await isListed(env,payer,publicUrl,fetcher),false);
   resetListingCache();
 });
+
+test('personal relay setup accepts only its operator on a workers.dev hostname', async () => {
+  const personal = 'https://npn-kora-relay.alice.workers.dev';
+  const env = {OPERATORS:payer,REGISTRY_RPC:'https://rpc.example.org'};
+  const get = (url, bindings) => worker.fetch(new Request(url),bindings);
+  const own = await get(personal+'/'+payer,env);
+  assert.deepEqual(await own.json(),{protocol:'npn-relay/1',operator:payer});
+  assert.equal((await get(personal+'/'+payer,{...env,OPERATORS:''})).status,404);
+  assert.equal((await get(personal+'/'+payer,{...env,REGISTRY_RPC:''})).status,503);
+  assert.equal((await get('https://unrelated.example/'+payer,env)).status,404);
+  assert.equal((await get(personal+'/'+payer,{...env,PUBLIC_HOST:'relay.example.org'})).status,404);
+});

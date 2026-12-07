@@ -2,10 +2,16 @@
 
 Run a public HTTPS relay for wallet-authenticated Kora operators. One Node.js process holds the outbound operator WebSockets in memory. The relay uses no database, Cloudflare account or Durable Objects. Customer apps use stock Kora JSON-RPC.
 
+## Deploy your own Cloudflare relay
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/bropump/npn-kora-relay/tree/cloudflare-setup)
+
+Sign in to Cloudflare, connect your Git provider, and enter your public NPN operator wallet address in OPERATORS and your HTTPS Solana mainnet RPC in REGISTRY_RPC. Deploy and copy the resulting workers.dev URL into the NPN terminal. Over SSH, open the deployment link in a browser on your own computer. Fund and list the operator through NPN. The relay verifies the signed listing before forwarding quotes and sponsorship requests. The operator wallet stays on the device.
+
 ## Host a relay
 
 1. Use Node 24.2 or newer. Run `npm ci` and `npm test`.
-2. Copy `.env.example` to `.env`. Set `PUBLIC_HOST` to your public hostname and `REGISTRY_RPC` to your HTTPS Solana mainnet RPC. Keep provider credentials on the server. In allowlist mode, add comma-separated operator wallet public keys to `OPERATORS`. Setting `ADMISSION=wallet` lets any wallet authenticate for bootstrap metadata. Both modes check a finalized, wallet-signed NPN listing for the exact hostname and wallet before forwarding quotes or sponsorship requests.
+2. Copy `server.env.example` to `.env`. Set `PUBLIC_HOST` to your public hostname and `REGISTRY_RPC` to your HTTPS Solana mainnet RPC. Keep provider credentials on the server. In allowlist mode, add comma-separated operator wallet public keys to `OPERATORS`. Setting `ADMISSION=wallet` lets any wallet authenticate for bootstrap metadata. Both modes check a finalized, wallet-signed NPN listing for the exact hostname and wallet before forwarding quotes or sponsorship requests.
 3. Run `node --env-file=.env server.mjs` as a supervised service. It listens on 127.0.0.1:8787. Point your TLS reverse proxy at this listener. Preserve the Host header and WebSocket upgrades, and overwrite X-Real-IP at the trusted proxy. Use one process per public hostname so requests reach the live operator sockets.
 4. Give operators your HTTPS origin, for example `https://relay.example.com`. Each operator chooses it in a compatible NPN operator app. Its public Kora endpoint is `https://relay.example.com/<wallet>`. Registering that endpoint and leaving a previous relay are operator decisions.
 
