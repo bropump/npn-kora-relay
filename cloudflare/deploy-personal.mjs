@@ -7,7 +7,8 @@ if (process.env.GITHUB_ACTIONS || (process.env.CI && !process.env.WORKERS_CI && 
 }
 const code=randomBytes(32).toString('hex');
 const hash=createHash('sha256').update(code).digest('hex');
-const args=['deploy','--var','PAIR_HASH:'+hash,'--var','PAIR_UNTIL:'+String(Date.now()+30*60_000)];
+// Preserve a legacy OWNER_WALLET binding until both signatures migrate it.
+const args=['deploy','--keep-vars','--var','PAIR_HASH:'+hash,'--var','PAIR_UNTIL:'+String(Date.now()+30*60_000)];
 const name=process.env.NPN_PERSONAL_WORKER_NAME;
 if (name) {
   if (!/^npn-personal-[a-z0-9-]{1,39}$/.test(name)) throw Error('Use an npn-personal- Worker name.');
