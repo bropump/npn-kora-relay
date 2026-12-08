@@ -1,4 +1,5 @@
-import common, {OperatorRelay as BaseRelay} from './worker.mjs';
+import common, {OperatorRelay as BaseRelay,personalHostname} from './worker.mjs';
+import {nodeRoute} from '../relay-v2.mjs';
 import {keybytes} from '../record.mjs';
 
 // Only the checked Worker above owns this binding. Objects still verify the wallet signature.
@@ -11,26 +12,51 @@ const reply = (value, status = 200) => Response.json(value, {
 
 // One durable, account-controlled binding per deployment, including after an upgrade.
 export class PersonalOwner {
-  constructor(ctx) { this.storage = ctx.storage; }
+  constructor(ctx, env={}) { this.storage=ctx.storage; this.env=env; }
   async fetch(req) {
-    if (req.method === 'GET') return reply(await this.storage.get('owner') || null);
-    const payer = await req.text();
-    const owner = await this.storage.transaction(async tx => {
-      const current = await tx.get('owner');
+    const path=new URL(req.url).pathname;
+    if (path==='/v2/status') {
+      const pair=await this.storage.transaction(async tx=>({
+        node:await tx.get('node') || null,wallet:await tx.get('owner') || this.env.OWNER_WALLET || null,
+      }));
+      return reply({node:pair.node || (pair.wallet ? null : this.env.OWNER_NODE) || null,wallet:pair.wallet});
+    }
+    if (path==='/v2/pair' || path==='/v2/auth') {
+      const {node,payer}=await req.json();
+      try { keybytes(node); if (path==='/v2/auth') keybytes(payer); } catch { return reply(null,400); }
+      const accepted=await this.storage.transaction(async tx=>{
+        const current=await tx.get('node');
+        if (current) return current===node;
+        const legacy=await tx.get('owner') || this.env.OWNER_WALLET;
+        if (this.env.OWNER_NODE && this.env.OWNER_NODE!==node) return false;
+        if (legacy && (path!=='/v2/auth' || legacy!==payer)) return false;
+        if (!legacy && !this.env.OWNER_NODE && path!=='/v2/pair') return false;
+        await tx.put('node',node);
+        return true;
+      });
+      return reply(accepted ? node : null,accepted ? 200 : 409);
+    }
+    if (path!=='/') return reply(null,404);
+    if (req.method==='GET') return reply(await this.storage.get('owner') || this.env.OWNER_WALLET || null);
+    const payer=await req.text();
+    const owner=await this.storage.transaction(async tx=>{
+      const current=await tx.get('owner');
       if (current) return current;
-      await tx.put('owner', payer);
+      if (this.env.OWNER_WALLET && this.env.OWNER_WALLET!==payer) return null;
+      if (!this.env.OWNER_WALLET && (this.env.OWNER_NODE || await tx.get('node'))) return null;
+      await tx.put('owner',payer);
       return payer;
     });
-    return reply(owner, owner === payer ? 200 : 409);
+    return reply(owner,owner===payer ? 200 : 409);
   }
 }
 
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (url.protocol !== 'https:' || !/^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url.hostname)
-        || url.port || url.search) return reply({error:'Unknown route'},404);
-    if (url.pathname === '/' && req.method === 'GET') {
+    if (!personalHostname(url)) return reply({error:'Unknown route'},404);
+    const setupHost=/^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url.hostname);
+    if (setupHost && url.pathname === '/' && req.method === 'GET') {
       return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
 <title>Connect NPN Kora</title><style>body{font:1.1rem system-ui;max-width:31rem;margin:10vh auto;padding:1.5rem;color:#152924}a,button{display:inline-block;padding:.8rem 1rem;margin:.5rem .3rem .5rem 0;border-radius:1rem;background:#164f42;color:white;border:0;text-decoration:none;font:inherit} [hidden]{display:none}</style>
 <h1>Connect NPN Kora</h1><p id="message">Open your private setup link from the Cloudflare deploy log.</p>
@@ -44,19 +70,36 @@ const b=document.getElementById('copy');b.hidden=false;b.onclick=async()=>{try{a
           'content-security-policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"}});
     }
     const owner = env.OWNER.get(env.OWNER.idFromName('owner'));
-    if (url.pathname === '/pair' && req.method === 'POST') {
-      if (env.OWNER_WALLET) return reply({error:'This deployment is already paired'},409);
+    if (setupHost && url.pathname === '/pair' && req.method === 'POST') {
+      if (env.OWNER_NODE || env.OWNER_WALLET) return reply({error:'This deployment is already paired'},409);
       if (!(await env.LIMIT.limit({key:'pair:'+req.headers.get('CF-Connecting-IP')})).success)
         return reply({error:'Try again shortly'},429);
-      const payer = req.headers.get('NPN-Operator') || '';
-      try { keybytes(payer); } catch { return reply({error:'Invalid operator wallet'},400); }
+      const node=req.headers.get('NPN-Node');
+      const payer=req.headers.get('NPN-Operator') || '';
+      try { keybytes(node ?? payer); } catch { return reply({error:'Invalid operator identity'},400); }
       const code = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.get('Authorization') || '')?.[1];
       if (!code || !env.PAIR_UNTIL || Date.now() >= Number(env.PAIR_UNTIL))
         return reply({error:'Setup link expired. Deploy again for a new link.'},403);
       const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(code)));
       const hex = Array.from(hash, byte=>byte.toString(16).padStart(2,'0')).join('');
       if (hex !== env.PAIR_HASH) return reply({error:'Invalid setup link'},403);
+      if (node) return owner.fetch('https://owner.internal/v2/pair',{method:'POST',body:JSON.stringify({node})});
       return owner.fetch('https://owner.internal/',{method:'POST',body:payer});
+    }
+    const target=nodeRoute(url.pathname,url.origin);
+    if (target) {
+      if (!(await env.LIMIT.limit({key:'edge:'+req.headers.get('CF-Connecting-IP')})).success)
+        return reply({error:'Try again shortly'},429);
+      if (env.OWNER_NODE && env.OWNER_NODE!==target.node) return reply({error:'Unknown node'},404);
+      const binding=await owner.fetch('https://owner.internal/v2/status');
+      if (!binding.ok) return reply({error:'Unable to verify owner'},503);
+      const {node,wallet}=await binding.json();
+      if (node!==target.node) {
+        if (node || !wallet) return reply({error:'Unknown node'},404);
+        const socket=target.connect && req.method==='GET' && req.headers.get('Upgrade')?.toLowerCase()==='websocket';
+        if (!socket) return reply({protocol:'npn-relay/2',node:target.node,requiresLegacyWallet:wallet},409);
+      }
+      return common.fetch(req,{...env,PERSONAL:true,ADMISSION:'wallet',LIMIT:undefined});
     }
     const match = /^\/(?:connect\/)?([1-9A-HJ-NP-Za-km-z]{32,44})\/?$/.exec(url.pathname);
     if (!match) return reply({error:'Unknown route'},404);

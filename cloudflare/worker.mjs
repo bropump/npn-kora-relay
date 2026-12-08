@@ -1,3 +1,4 @@
+import {nodeRoute,nodeAuth} from '../relay-v2.mjs';
 import {DurableObject} from 'cloudflare:workers';
 import {keybytes,readRecord,recordAddress} from '../record.mjs';
 
@@ -109,9 +110,9 @@ async function ensureGenesis(endpoint,fetcher) {
   return pending;
 }
 
-export async function isListed(env,payer,publicUrl,fetcher=fetch) {
+export async function isListed(env,payer,publicUrl,fetcher=fetch,session='') {
   const cacheMs=parseCacheMs(env.LISTING_CACHE_MS,DEFAULT_LISTING_CACHE_MS);
-  const key=payer+'\0'+publicUrl;
+  const key=payer+'\0'+publicUrl+(session ? '\0'+session : '');
   const now=Date.now();
   const cached=cacheMs>0 ? listingCache.get(key) : undefined;
   if (cached && cached.until>now) return true;
@@ -184,10 +185,24 @@ export async function isListed(env,payer,publicUrl,fetcher=fetch) {
   return job;
 }
 
+// Cloudflare dispatches a custom domain to the Worker through its configured route.
+// Derive the public origin only from that Request URL. Never inspect forwarding headers.
+export function personalHostname(url) {
+  if (url.protocol!=='https:' || url.username || url.password || url.port || url.search || url.hash) return null;
+  const host=url.hostname;
+  const labels=host.split('.');
+  if (host.length>253 || labels.length<2 || !/^[a-z][a-z0-9-]*$/.test(labels.at(-1)) ||
+      !labels.every(l=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l)) ||
+      /(^|\.)(localhost|local|internal|onion|invalid|test|example|arpa)$/.test(host)) return null;
+  return host;
+}
+
 function parseTarget(url,env) {
   // Cloudflare routes the deployed workers.dev hostname to this Worker.
-  const host=env.PUBLIC_HOST || (/^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url.hostname) ? url.hostname : '');
+  const host=env.PERSONAL ? personalHostname(url) : env.PUBLIC_HOST || (/^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url.hostname) ? url.hostname : '');
   if (url.protocol!=='https:' || url.hostname!==host || url.search) return null;
+  const node=nodeRoute(url.pathname,'https://'+host);
+  if (node) return url.origin===node.origin && !url.search && !url.hash ? node : null;
   const connect=url.pathname.startsWith('/connect/');
   const match=connect
     ? /^\/connect\/([1-9A-HJ-NP-Za-km-z]{32,44})\/?$/.exec(url.pathname)
@@ -212,11 +227,12 @@ export default {
     const url=new URL(req.url);
     const target=parseTarget(url,env);
     if (!target) return json({error:'Unknown operator'},404);
-    if (req.method==='GET' && !target.connect) {
+    if (!target.node && req.method==='GET' && !target.connect) {
       try { if (!env.PERSONAL) parseRpcEndpoints(env.REGISTRY_RPC || env.TRITON_MAINNET_RPC); }
       catch { return json({error:'Configure the REGISTRY_RPC secret in Cloudflare'},503); }
       return json({protocol:'npn-relay/1',operator:target.payer});
     }
+    if (target.node && req.method==='GET' && !target.connect) return json({protocol:'npn-relay/2',node:target.node});
     if (req.method==='OPTIONS' && !target.connect) {
       return new Response(null,{status:204,headers:{
         'access-control-allow-origin':'*',
@@ -230,7 +246,7 @@ export default {
       const ip=req.headers.get('CF-Connecting-IP')||'unknown';
       if (!(await env.LIMIT.limit({key:ip})).success) return json({error:'Rate limited'},429);
     }
-    return env.RELAY.get(env.RELAY.idFromName(target.payer)).fetch(req);
+    return env.RELAY.get(env.RELAY.idFromName(target.sessionKey || target.payer)).fetch(req);
   },
 };
 
@@ -280,6 +296,7 @@ export class OperatorRelay extends DurableObject {
         .replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
       ws.serializeAttachment({
         payer:target.payer,
+        node:target.node,
         origin:target.origin,
         publicUrl:target.publicUrl,
         nonce,
@@ -310,6 +327,7 @@ export class OperatorRelay extends DurableObject {
     const active=this.getActiveSession(target.publicUrl);
     if (!active) return json({error:'Operator offline'},503);
     const {ws,attachment}=active;
+    if (target.node) target.payer=attachment.payer;
     if (body.method==='npnOperatorProof' && !attachment.operatorProof) {
       return json({jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Operator proof method unavailable'}});
     }
@@ -319,7 +337,7 @@ export class OperatorRelay extends DurableObject {
       try {
         const listed = this.env.PERSONAL
           ? await this.personalListing(target,ws)
-          : await isListed(this.env,target.payer,target.publicUrl,fetch);
+          : await isListed(this.env,target.payer,target.publicUrl,fetch,attachment.session);
         if (!listed) {
           return json({error:'No active mainnet listing'},404);
         }
@@ -329,7 +347,7 @@ export class OperatorRelay extends DurableObject {
       }
     }
 
-    if (ws.readyState!==1) return json({error:'Operator disconnected'},503);
+    if (ws.readyState!==1 || (target.node && this.getActiveSession(target.publicUrl)?.ws!==ws)) return json({error:'Operator disconnected'},503);
     if ((body.method==='signTransaction' || body.method==='signAndSendTransaction') && !attachment.payments) {
       return json({jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Public sponsorship is disabled on this operator'}});
     }
@@ -339,7 +357,7 @@ export class OperatorRelay extends DurableObject {
 
   async personalListing(target,ws) {
     const cached=this.listingCheck;
-    if (cached?.ws===ws && cached.until>Date.now()) return cached.result;
+    if (cached?.ws===ws && cached.publicUrl===target.publicUrl && cached.until>Date.now()) return cached.result;
     // Query only this wallet's finalized record through the already authenticated operator.
     const result=(async()=>{
       const reply=await this.forward(ws,{jsonrpc:'2.0',id:crypto.randomUUID(),method:'npnReadListing',params:{}},12_000);
@@ -351,7 +369,7 @@ export class OperatorRelay extends DurableObject {
       const listing=readRecord(recordAddress(target.payer),acct,GENESIS);
       return listing.operator===target.payer && listing.payment===target.payer && listing.url===target.publicUrl;
     })();
-    const entry={ws,until:Date.now()+15_000,result};
+    const entry={ws,publicUrl:target.publicUrl,until:Date.now()+15_000,result};
     this.listingCheck=entry;
     try {
       const ok=await result;
@@ -393,13 +411,29 @@ export class OperatorRelay extends DurableObject {
       const d=ws.deserializeAttachment();
       if (!d) throw Error();
       if (!d.ready) {
-        if (Date.now()>d.until || m.type!=='auth' || m.payer!==d.payer || typeof m.signature!=='string' || m.signature.length!==88) throw Error();
-        const raw=keybytes(d.payer);
-        const key=await crypto.subtle.importKey('raw',raw,{name:'Ed25519'},false,['verify']);
-        const proof=enc.encode('\0NeiroPayRelay/1\n'+d.origin+'\n'+d.payer+'\n'+d.nonce);
-        proof[0]=255;
-        const valid=await crypto.subtle.verify('Ed25519',key,Uint8Array.from(atob(m.signature),c=>c.charCodeAt(0)),proof);
-        if (!valid) throw Error();
+        if (Date.now()>d.until || m.type!=='auth') throw Error();
+        if (d.node) {
+          if (!nodeAuth(m,d,d.nonce)) throw Error();
+          const open=this.env.ADMISSION==='wallet';
+          if (!open && !(this.env.OPERATORS||'').split(',').some(key=>key.trim()===m.payer)) throw Error();
+          if (this.env.PERSONAL) {
+            if (this.env.OWNER_NODE && this.env.OWNER_NODE!==d.node) throw Error();
+            const owner=this.env.OWNER.get(this.env.OWNER.idFromName('owner'));
+            const accepted=await owner.fetch('https://owner.internal/v2/auth',{
+              method:'POST',body:JSON.stringify({node:d.node,payer:m.payer}),
+            });
+            if (!accepted.ok) throw Error();
+          }
+          d.payer=m.payer;
+        } else {
+          if (Date.now()>d.until || m.type!=='auth' || m.payer!==d.payer || typeof m.signature!=='string' || m.signature.length!==88) throw Error();
+          const raw=keybytes(d.payer);
+          const key=await crypto.subtle.importKey('raw',raw,{name:'Ed25519'},false,['verify']);
+          const proof=enc.encode('\0NeiroPayRelay/1\n'+d.origin+'\n'+d.payer+'\n'+d.nonce);
+          proof[0]=255;
+          const valid=await crypto.subtle.verify('Ed25519',key,Uint8Array.from(atob(m.signature),c=>c.charCodeAt(0)),proof);
+          if (!valid) throw Error();
+        }
         if (Date.now()>d.until || ws.readyState!==1) throw Error();
         let hasPendingHandshake=false;
         for (const other of this.ctx.getWebSockets()) {
@@ -408,6 +442,7 @@ export class OperatorRelay extends DurableObject {
           if (od?.ready) {
             other.serializeAttachment({ready:false,until:0,payer:d.payer});
             other.close(1000,'Reconnected');
+            if (d.node) for (const p of this.pending.values()) if (p.ws===other) p.done(null);
           } else if (other.readyState===1) {
             hasPendingHandshake=true;
           }
@@ -418,6 +453,8 @@ export class OperatorRelay extends DurableObject {
           payments:m.payments===true,
           operatorProof:m.operatorProof===true,
           payer:d.payer,
+          node:d.node,
+          session:d.node ? d.nonce : undefined,
           publicUrl:d.publicUrl,
         };
         ws.serializeAttachment(readyAttachment);

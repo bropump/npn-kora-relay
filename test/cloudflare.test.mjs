@@ -244,3 +244,35 @@ test('personal relay verifies the exact signed listing and exposes no general re
   assert.equal((await (await req('getBlockhash')).json()).result,'forwarded');
   assert.deepEqual(calls,['npnReadListing','estimateTransactionFee','getBlockhash']);
 });
+
+test('a personal Worker serves its bound public domain with a wallet socket and listing for that exact origin',async()=>{
+  const {default:personal,OperatorRelay:PersonalRelay}=await import('../cloudflare/personal.mjs');
+  const custom='https://pay.operator-zone.net', original='https://npn-personal.alice.workers.dev';
+  const customUrl=custom+'/'+payer;
+  const accepted={payer,publicUrl:customUrl,ready:true,payments:true};
+  let listing=makeAccount({url:original+'/'+payer});
+  const ws={readyState:1,deserializeAttachment:()=>accepted,send(raw){
+    const {ticket,body}=JSON.parse(raw);
+    const result=body.method==='npnReadListing'?listing:'forwarded';
+    relay.webSocketMessage(ws,JSON.stringify({type:'reply',ticket,body:{jsonrpc:'2.0',id:body.id,result}}));
+  }};
+  const relay=new PersonalRelay({getWebSockets:()=>[ws]},{OWNER_WALLET:payer});
+  const env={OWNER_WALLET:payer,LIMIT:{limit:async()=>({success:true})},
+    OWNER:{idFromName:()=>1,get:()=>({fetch:()=>Response.json(payer)})},
+    RELAY:{idFromName:k=>k,get:k=>{assert.equal(k,payer);return relay;}}};
+  const get=(url,headers={})=>personal.fetch(new Request(url,{headers}),env);
+  const post=(url,method,headers={})=>personal.fetch(new Request(url,{method:'POST',headers,
+    body:JSON.stringify({id:1,jsonrpc:'2.0',method})}),env);
+  assert.deepEqual(await(await get(customUrl)).json(),{protocol:'npn-relay/1',operator:payer});
+  assert.equal((await get(custom+'/'+'1'.repeat(32))).status,404);
+  assert.equal((await(await post(customUrl,'getPayerSigner')).json()).result,'forwarded');
+  assert.equal((await post(original+'/'+payer,'getPayerSigner',{Host:'pay.operator-zone.net','X-Forwarded-Host':'pay.operator-zone.net'})).status,503);
+  assert.equal((await post(customUrl,'estimateTransactionFee')).status,404);
+  relay.listingCheck=null;listing=makeAccount({url:customUrl});
+  assert.equal((await(await post(customUrl,'estimateTransactionFee')).json()).result,'forwarded');
+  const spoof={Host:'pay.operator-zone.net','X-Forwarded-Host':'pay.operator-zone.net'};
+  for(const src of ['http://pay.operator-zone.net','https://127.0.0.1','https://localhost','https://pay.operator-zone.net:8443'])
+    assert.equal((await get(src+'/'+payer,spoof)).status,404,src);
+  assert.equal((await get(customUrl+'?host=pay.operator-zone.net')).status,404);
+  assert.equal((await personal.fetch(new Request(custom+'/pair',{method:'POST'}),env)).status,404);
+});
