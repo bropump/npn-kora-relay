@@ -31,6 +31,7 @@ function makeListing(wallet,url) {
 const code='ab'.repeat(32);
 const storage=await mkdtemp(join(tmpdir(),'npn-node-relay-test-'));
 let mf; const clients=new Set();
+let oldSocket, receivedLegacyRequest, legacyClosed, pendingLegacyCall;
 async function runtime(vars={}) {
   const options={name:'relay',modules:true,script,cf:false,host:'127.0.0.1',port:0,
     compatibilityDate:'2026-03-01',compatibilityFlags:['nodejs_compat'],
@@ -51,6 +52,10 @@ async function auth(node,wallet,{validWallet=true,validNode=true,legacy=false,pr
   const response=await mf.dispatchFetch(origin+path,{headers:{Upgrade:'websocket'}});
   if (response.status!==101) return response.status;
   const ws=response.webSocket; clients.add(ws);
+  if (legacy && mode==='legacy') {
+    oldSocket=ws;
+    legacyClosed=new Promise(resolve=>ws.addEventListener('close',ev=>resolve(ev.code),{once:true}));
+  }
   return new Promise((resolve,reject)=>{
     const timer=setTimeout(()=>reject(Error('WebSocket handshake timeout')),4000);
     const done=status=>{clearTimeout(timer);resolve(status);};
@@ -68,6 +73,7 @@ async function auth(node,wallet,{validWallet=true,validNode=true,legacy=false,pr
         }}));
       } else if (msg.type==='ready') done('ready');
       else if (msg.type==='request') {
+        if (ws===oldSocket && msg.body.method==='getConfig' && receivedLegacyRequest) {receivedLegacyRequest();return;}
         const result=msg.body.method==='npnReadListing' ? listings.get(recordAddress(wallet.address))||null : wallet.address;
         ws.send(JSON.stringify({type:'reply',ticket:msg.ticket,body:{jsonrpc:'2.0',id:msg.body.id,result}}));
       }
@@ -89,12 +95,18 @@ try {
   mf=await runtime(mode==='fixed' ? {OWNER_NODE:node.address} : {});
   if (mode==='legacy') {
     assert.equal((await pair(original,true)).status,200);
+    assert.equal(await auth(node,original,{legacy:true}),'ready');
+    assert.equal((await call(origin+'/'+original.address)).result,original.address);
     assert.equal((await mf.dispatchFetch(urlFor(node))).status,409);
     assert.equal((await (await mf.dispatchFetch(urlFor(node))).json()).requiresLegacyWallet,original.address);
     assert.equal(await auth(node,original,{probe:true}),'probed');
     assert.equal(await auth(node,second),'closed');
     assert.equal((await pair(node)).status,409);
     assert.equal((await mf.dispatchFetch(urlFor(node))).status,409);
+    assert.equal((await call(origin+'/'+original.address)).result,original.address);
+    const received=new Promise(resolve=>{receivedLegacyRequest=resolve;});
+    pendingLegacyCall=call(origin+'/'+original.address,'getConfig');
+    await received;
   }
   if (mode==='manual') {
     assert.equal((await mf.dispatchFetch(urlFor(node))).status,404);
@@ -116,7 +128,14 @@ try {
     assert.equal((await pair(otherNode)).status,409);
     assert.equal(await auth(otherNode,original),404);
   }
-  if (managed || mode==='legacy') {
+  if (mode==='legacy') {
+    assert.equal(await Promise.race([legacyClosed,new Promise(resolve=>setTimeout(()=>resolve('timeout'),2000))]),1008);
+    assert.equal((await pendingLegacyCall).status,503);
+    assert.equal((await pair(original,true)).status,409,'old bearer cannot restore v1');
+    assert.equal((await mf.dispatchFetch(origin+'/'+original.address)).status,404);
+    assert.equal((await call(origin+'/'+original.address)).status,404);
+  }
+  if (managed) {
     assert.equal(await auth(node,original,{legacy:true}),'ready');
     assert.equal((await call(origin+'/'+original.address)).result,original.address);
   } else {
@@ -134,9 +153,13 @@ try {
   assert.equal(await auth(node,second),'ready');
   assert.equal((await call(urlFor(node),'estimateTransactionFee')).result,second.address);
   if (!managed) {
-    await shutdown();mf=await runtime();
+    await shutdown();mf=await runtime(mode==='legacy' ? {OWNER_WALLET:original.address} : {});
     assert.equal((await mf.dispatchFetch(urlFor(node))).status,200);
     assert.equal((await mf.dispatchFetch(urlFor(otherNode))).status,404);
+    assert.equal(await auth(node,original,{legacy:true}),404);
+    assert.equal((await call(origin+'/'+original.address)).status,404);
+    assert.equal(await auth(node,second),'ready');
+    assert.equal((await call(urlFor(node))).result,second.address);
   }
   console.log('PASS workerd v2 '+mode+' setup, dual signatures, payer rotation, exact listing and durable ownership');
 } finally {await shutdown();await rm(storage,{recursive:true,force:true});}

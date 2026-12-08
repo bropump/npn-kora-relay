@@ -12,7 +12,7 @@ To deploy the template into an **existing account**, use the button above, selec
 
 For a preconfigured personal Worker, set `OWNER_NODE` to the installation's public node identity. Manual setup pairs that identity using the private deployment link. Keep the link private until pairing. The first pairing pins the node in Durable Object storage and survives redeployment. The node can authorize a replacement operator wallet for the same public URL.
 
-An upgraded Worker previously paired to a wallet requires the existing wallet and the installation key to sign its first v2 connection. Its original wallet URL remains available to v1 clients.
+An upgraded Worker previously paired to a wallet requires the existing wallet and the installation key to sign its first v2 connection. The wallet URL works until that connection succeeds. At that point the Worker closes existing wallet-only tunnels, retires the wallet URL, and serves the installation at `/n/<node>`. Update the on-chain listing to this URL for paid requests. A later wallet change keeps the installation URL.
 
 The operator opens an outbound authenticated WebSocket. A personal Worker reads only the operator’s finalized listing through that socket and verifies its signature, wallet, and exact URL. It trusts the paired operator’s RPC view of mainnet. The RPC URL and its credentials stay with the operator. Public clients can independently check the on-chain listing.
 

@@ -4,7 +4,30 @@ import {keybytes} from '../record.mjs';
 
 // Only the checked Worker above owns this binding. Objects still verify the wallet signature.
 export class OperatorRelay extends BaseRelay {
-  constructor(ctx, env) { super(ctx,{...env,PERSONAL:true,ADMISSION:'wallet'}); }
+  constructor(ctx, env) {
+    super(ctx,{...env,PERSONAL:true,ADMISSION:'wallet'});
+    ctx.blockConcurrencyWhile(async()=>{
+      this.walletRouteRetired=!!await ctx.storage.get('walletRouteRetired');
+    });
+  }
+  async fetch(req) {
+    if (this.walletRouteRetired) return reply({error:'Unknown operator'},404);
+    return super.fetch(req);
+  }
+  async webSocketMessage(ws,data) {
+    if (this.walletRouteRetired) { ws.close(1008,'Wallet route retired'); return; }
+    return super.webSocketMessage(ws,data);
+  }
+  // Private Durable Object RPC. Only PersonalOwner calls this on the v1 wallet object.
+  async retireWalletRoute() {
+    this.walletRouteRetired=true;
+    for (const ws of this.ctx.getWebSockets()) {
+      ws.serializeAttachment({ready:false,until:0});
+      this.webSocketClose(ws);
+      if (ws.readyState===1) ws.close(1008,'Wallet route retired');
+    }
+    await this.ctx.storage.put('walletRouteRetired',true);
+  }
 }
 const reply = (value, status = 200) => Response.json(value, {
   status, headers: {'cache-control':'no-store','referrer-policy':'no-referrer'},
@@ -24,26 +47,40 @@ export class PersonalOwner {
     if (path==='/v2/pair' || path==='/v2/auth') {
       const {node,payer}=await req.json();
       try { keybytes(node); if (path==='/v2/auth') keybytes(payer); } catch { return reply(null,400); }
-      const accepted=await this.storage.transaction(async tx=>{
+      const decision=await this.storage.transaction(async tx=>{
         const current=await tx.get('node');
-        if (current) return current===node;
         const legacy=await tx.get('owner') || this.env.OWNER_WALLET;
+        if (current) {
+          if (current!==node) return null;
+          return {retire:legacy && !await tx.get('retiredLegacyRoute') ? legacy : null};
+        }
         if (this.env.OWNER_NODE && this.env.OWNER_NODE!==node) return false;
         if (legacy && (path!=='/v2/auth' || legacy!==payer)) return false;
         if (!legacy && !this.env.OWNER_NODE && path!=='/v2/pair') return false;
         await tx.put('node',node);
-        return true;
+        return {retire:legacy};
       });
-      return reply(accepted ? node : null,accepted ? 200 : 409);
+      if (!decision) return reply(null,409);
+      if (decision.retire) {
+        const walletObject=this.env.RELAY.get(this.env.RELAY.idFromName(decision.retire));
+        await walletObject.retireWalletRoute();
+        await this.storage.put('retiredLegacyRoute',true);
+      }
+      return reply(node);
     }
     if (path!=='/') return reply(null,404);
-    if (req.method==='GET') return reply(await this.storage.get('owner') || this.env.OWNER_WALLET || null);
+    if (req.method==='GET') {
+      const owner=await this.storage.transaction(async tx=>
+        await tx.get('node') ? null : await tx.get('owner') || this.env.OWNER_WALLET || null);
+      return reply(owner);
+    }
     const payer=await req.text();
     const owner=await this.storage.transaction(async tx=>{
+      if (await tx.get('node')) return null;
       const current=await tx.get('owner');
       if (current) return current;
       if (this.env.OWNER_WALLET && this.env.OWNER_WALLET!==payer) return null;
-      if (!this.env.OWNER_WALLET && (this.env.OWNER_NODE || await tx.get('node'))) return null;
+      if (!this.env.OWNER_WALLET && this.env.OWNER_NODE) return null;
       await tx.put('owner',payer);
       return payer;
     });

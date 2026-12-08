@@ -232,7 +232,7 @@ test('personal relay verifies the exact signed listing and exposes no general re
     const result=body.method==='npnReadListing'?account:'forwarded';
     relay.webSocketMessage(ws,JSON.stringify({type:'reply',ticket,body:{jsonrpc:'2.0',id:body.id,result}}));
   }};
-  const relay=new PersonalRelay({getWebSockets:()=>[ws]}, {});
+  const relay=new PersonalRelay({getWebSockets:()=>[ws],blockConcurrencyWhile:fn=>fn(),storage:new Map()}, {});
   const req=method=>relay.fetch(new Request(publicUrl,{method:'POST',body:JSON.stringify({id:1,jsonrpc:'2.0',method})}));
   assert.equal((await req('npnReadListing')).status,400);
   assert.equal((await req('estimateTransactionFee')).status,404);
@@ -256,7 +256,7 @@ test('a personal Worker serves its bound public domain with a wallet socket and 
     const result=body.method==='npnReadListing'?listing:'forwarded';
     relay.webSocketMessage(ws,JSON.stringify({type:'reply',ticket,body:{jsonrpc:'2.0',id:body.id,result}}));
   }};
-  const relay=new PersonalRelay({getWebSockets:()=>[ws]},{OWNER_WALLET:payer});
+  const relay=new PersonalRelay({getWebSockets:()=>[ws],blockConcurrencyWhile:fn=>fn(),storage:new Map()},{OWNER_WALLET:payer});
   const env={OWNER_WALLET:payer,LIMIT:{limit:async()=>({success:true})},
     OWNER:{idFromName:()=>1,get:()=>({fetch:()=>Response.json(payer)})},
     RELAY:{idFromName:k=>k,get:k=>{assert.equal(k,payer);return relay;}}};
