@@ -1,10 +1,13 @@
 import http from 'node:http';
 import {isIP} from 'node:net';
 
-// The HTTPS proxy must overwrite X-Real-IP. The origin only listens on loopback.
-export function clientIP(req) {
-  const ip = req.headers['x-real-ip'];
-  return typeof ip === 'string' && isIP(ip) ? ip : req.socket.remoteAddress;
+// Only trust X-Real-IP when explicitly behind a trusted reverse proxy (TRUST_PROXY=1).
+export function clientIP(req, trustProxy = process.env.TRUST_PROXY === '1') {
+  if (trustProxy) {
+    const ip = req.headers['x-real-ip'];
+    if (typeof ip === 'string' && isIP(ip)) return ip;
+  }
+  return req.socket.remoteAddress || 'unknown';
 }
 
 export function rateLimiter(max) {

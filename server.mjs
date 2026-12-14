@@ -1,13 +1,26 @@
 import {randomBytes,randomUUID,createPublicKey,verify} from 'node:crypto';
+import {nodeRoute,nodeAuth} from './relay-v2.mjs';
 import {WebSocketServer} from 'ws';
-import {keybytes,readRecord,recordAddress} from './record.mjs';
+import {keybytes} from './record.mjs';
+import {listingQuery,matchesListing} from './listing.mjs';
 import {clientIP,json,rateLimiter,readBytes,serverFor} from './http.mjs';
 
 const genesis='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
 const DEFAULT_LISTING_CACHE_MS=15_000;
 const GENESIS_CACHE_MS=3_600_000;
+const MAX_UNAUTH_PER_KEY=4;
+const MAX_UNAUTH_GLOBAL=128;
+const MAX_AUTH_SESSIONS=512;
+const READ_RPC_TIMEOUT_MS=15_000;
+const SEND_RPC_TIMEOUT_MS=45_000;
+const MAX_BOOTSTRAP_REQ_BYTES=1_024;
+const MAX_BOOTSTRAP_RES_BYTES=8_192;
+const MAX_BOOTSTRAP_PER_MIN=30;
+const MAX_WS_PAYLOAD_BYTES=262_144;
 const bootstrap=new Set(['npnOperatorProof','getPayerSigner','getConfig','getVersion']);
-const methods=new Set([...bootstrap,'signTransaction','signAndSendTransaction','getBlockhash','getSupportedTokens','estimateTransactionFee','liveness']);
+const sendMethods=new Set(['signAndSendTransaction','signTransactionIfPaid']);
+const paymentMethods=new Set(['signTransaction','signAndSendTransaction','signTransactionIfPaid']);
+const methods=new Set([...bootstrap,...paymentMethods,'getBlockhash','getSupportedTokens','estimateTransactionFee','liveness']);
 
 function parseCacheMs(raw, fallback) {
   if (raw===undefined || raw==='') return fallback;
@@ -47,8 +60,8 @@ function createListingChecker(fetcher, upstream, cacheMs=DEFAULT_LISTING_CACHE_M
     for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
   }
 
-  async function isListed(payer,publicURL) {
-    const key=payer+'\0'+publicURL;
+  async function isListed(payer,publicURL,session='') {
+    const key=payer+'\0'+publicURL+(session ? '\0'+session : '');
     const now=Date.now();
     if (cacheMs>0) {
       const until=cache.get(key);
@@ -62,19 +75,9 @@ function createListingChecker(fetcher, upstream, cacheMs=DEFAULT_LISTING_CACHE_M
 
     const job=(async()=>{
       await ensureGenesis();
-      const address=recordAddress(payer);
-      const account=await rpc('getAccountInfo',[address,{encoding:'base64',commitment:'finalized'}]);
-      if (!Number.isSafeInteger(account?.context?.slot) || !account.value || !Number.isSafeInteger(account.value.lamports) || account.value.lamports<=0) {
-        cache.delete(key);
-        return false;
-      }
-      let ok=false;
-      try {
-        const record=readRecord(address,account.value,genesis);
-        ok=record.operator===payer && record.payment===payer && record.url===publicURL;
-      } catch {
-        ok=false;
-      }
+      const query=listingQuery(payer,publicURL);
+      const result=await rpc(query.method,query.params);
+      const ok=matchesListing(query,result,genesis,payer,publicURL);
       if (ok && cacheMs>0) {
         if (cache.size>=16_384) {
           const ts=Date.now();
@@ -105,21 +108,27 @@ export function createRelay(env, fetcher=fetch) {
   for (const payer of operators) keybytes(payer);
   const publicEnrollment=env.ADMISSION==='wallet';
   if (!publicEnrollment && env.ADMISSION && env.ADMISSION!=='allowlist') throw Error('Invalid ADMISSION');
-  const sessions=new Map(), slots=new Map();
+  const trustProxy=env.TRUST_PROXY==='1';
+  const sessions=new Map(), unauthSlots=new Map();
+  let unauthTotal=0;
   const limit=rateLimiter(60);
-  const sockets=new WebSocketServer({noServer:true,maxPayload:262144,perMessageDeflate:false});
+  const sockets=new WebSocketServer({noServer:true,maxPayload:MAX_WS_PAYLOAD_BYTES,perMessageDeflate:false});
   function route(req, connect) {
+    if (req.headers.host!==host) return null;
+    const node=nodeRoute(req.url,origin);
+    if (node) return node.connect===connect ? node : null;
     const pattern=connect ? /^\/connect\/([1-9A-HJ-NP-Za-km-z]{32,44})$/ : /^\/([1-9A-HJ-NP-Za-km-z]{32,44})$/;
     const payer=pattern.exec(req.url)?.[1];
     if (req.headers.host!==host || !payer || (!publicEnrollment && !operators.has(payer))) return null;
-    try { keybytes(payer); return payer; } catch { return null; }
+    try { keybytes(payer); return {payer,sessionKey:payer,publicUrl:origin+'/'+payer}; } catch { return null; }
   }
 
   const server=serverFor(async (req,res)=>{
-    const payer=route(req,false);
-    if (!payer) return json(res,403,{error:'Admission required'});
-    if (!limit(clientIP(req))) return json(res,429,{error:'Rate limited'});
+    const target=route(req,false);
+    if (!target) return json(res,403,{error:'Admission required'});
+    if (!limit(clientIP(req,trustProxy))) return json(res,429,{error:'Rate limited'});
     res.setHeader('access-control-allow-origin','*');
+    if (target.node && req.method==='GET') return json(res,200,{protocol:'npn-relay/2',node:target.node,listingVersion:7});
     if (req.method==='OPTIONS') {
       res.writeHead(204,{'access-control-allow-methods':'POST, OPTIONS','access-control-allow-headers':'content-type'});
       return res.end();
@@ -128,42 +137,68 @@ export function createRelay(env, fetcher=fetch) {
     const bytes=await readBytes(req,64000);
     let body;
     try { body=JSON.parse(bytes); } catch {return json(res,400,{error:'Invalid JSON'});}
-    if (body?.jsonrpc!=='2.0' || !methods.has(body.method) || !(Number.isSafeInteger(body.id)||typeof body.id==='string'))
+    if (!body || Array.isArray(body) || body.jsonrpc!=='2.0' || !methods.has(body.method) || !(Number.isSafeInteger(body.id)||typeof body.id==='string'))
       return json(res,400,{jsonrpc:'2.0',id:body?.id,error:{code:-32601,message:'Unsupported Kora method'}});
-    const session=sessions.get(payer);
+    const {sessionKey}=target;
+    const session=sessions.get(sessionKey);
     if (!session) return json(res,503,{error:'Operator offline'});
+    const isBootstrap=bootstrap.has(body.method);
+    if (isBootstrap) {
+      if (bytes.length>MAX_BOOTSTRAP_REQ_BYTES) return json(res,413,{error:'Bootstrap request too large'});
+      const now=Date.now();
+      if (now>=session.bootstrapWindowEnd) {
+        session.bootstrapWindowEnd=now+60_000;
+        session.bootstrapCount=0;
+      }
+      if (session.bootstrapCount>=MAX_BOOTSTRAP_PER_MIN) return json(res,429,{error:'Bootstrap rate limited'});
+      session.bootstrapCount++;
+    }
     if (body.method==='npnOperatorProof' && !session.operatorProof) return json(res,200,{jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Operator proof method unavailable'}});
     if (session.inFlight>=12) return json(res,429,{error:'Operator busy'});
     session.inFlight++;
     try {
-      if (!bootstrap.has(body.method) && !await listing.isListed(payer,origin+'/'+payer))
+      if (!isBootstrap && !await listing.isListed(session.payer,target.publicUrl,session.scope))
         return json(res,404,{error:'No active mainnet listing'});
-      if (sessions.get(payer)!==session || session.ws.readyState!==1) return json(res,503,{error:'Operator disconnected'});
-      if (['signTransaction','signAndSendTransaction'].includes(body.method) && !session.payments)
+      if (sessions.get(sessionKey)!==session || session.ws.readyState!==1) return json(res,503,{error:'Operator disconnected'});
+      if (paymentMethods.has(body.method) && !session.payments)
         return json(res,200,{jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Public sponsorship disabled'}});
       const ticket=randomUUID();
+      const timeout=sendMethods.has(body.method) ? SEND_RPC_TIMEOUT_MS : READ_RPC_TIMEOUT_MS;
+      const maxResponseBytes=isBootstrap ? MAX_BOOTSTRAP_RES_BYTES : MAX_WS_PAYLOAD_BYTES;
       const reply=await new Promise(resolve=>{
         const finish=value=>{clearTimeout(timer);session.pending.delete(ticket);resolve(value);};
-        const timer=setTimeout(()=>finish(null),105_000);
-        session.pending.set(ticket,finish);
+        const timer=setTimeout(()=>finish(null),timeout);
+        session.pending.set(ticket,{finish,maxResponseBytes});
         session.ws.send(JSON.stringify({type:'request',ticket,body}),error=>{if(error)finish(null);});
       });
+      if (reply?.__oversize) return json(res,502,{error:'Operator response too large'});
       if (reply?.jsonrpc!=='2.0' || reply.id!==body.id) return json(res,503,{error:'Operator disconnected or timed out'});
       json(res,200,reply);
     } finally {session.inFlight--;}
   });
 
   server.on('upgrade',(req,socket,head)=>{
-    const payer=route(req,true);
+    const target=route(req,true);
     const reject=status=>socket.end('HTTP/1.1 '+status+'\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
-    if (!payer || req.method!=='GET') return reject('403 Forbidden');
-    if (!limit(clientIP(req)) || sockets.clients.size>=512 || (slots.get(payer)||0)>=12) return reject('429 Too Many Requests');
+    if (!target || req.method!=='GET') return reject('403 Forbidden');
+    const {sessionKey,payer}=target;
+    if (!limit(clientIP(req,trustProxy)) || unauthTotal>=MAX_UNAUTH_GLOBAL || (unauthSlots.get(sessionKey)||0)>=MAX_UNAUTH_PER_KEY) return reject('429 Too Many Requests');
     sockets.handleUpgrade(req,socket,head,ws=>{
-      slots.set(payer,(slots.get(payer)||0)+1);
+      unauthTotal++;
+      unauthSlots.set(sessionKey,(unauthSlots.get(sessionKey)||0)+1);
+      let countedUnauth=true;
+      const releaseUnauth=()=>{
+        if (!countedUnauth) return;
+        countedUnauth=false;
+        unauthTotal--;
+        const remaining=(unauthSlots.get(sessionKey)||1)-1;
+        if (remaining>0) unauthSlots.set(sessionKey,remaining); else unauthSlots.delete(sessionKey);
+      };
       const nonce=randomBytes(32).toString('base64url'), deadline=Date.now()+8000;
       const timer=setTimeout(()=>ws.terminate(),8000);
-      const session={ws,pending:new Map(),inFlight:0,payments:false};
+      const session={ws,pending:new Map(),inFlight:0,payments:false,bootstrapWindowEnd:0,bootstrapCount:0};
       let authenticated=false;
+      let authenticating=false;
       let alive=true;
       const heartbeat=setInterval(()=>{
         if (!alive) return ws.terminate();
@@ -174,37 +209,52 @@ export function createRelay(env, fetcher=fetch) {
       ws.on('error',()=>ws.terminate());
       ws.on('close',()=>{
         clearTimeout(timer);clearInterval(heartbeat);
-        const remaining=slots.get(payer)-1;
-        if (remaining) slots.set(payer,remaining); else slots.delete(payer);
-        if (sessions.get(payer)===session) {
-          sessions.delete(payer);
-          listing.invalidate(payer);
+        releaseUnauth();
+        if (sessions.get(sessionKey)===session) {
+          sessions.delete(sessionKey);
+          listing.invalidate(session.payer);
         }
-        for (const finish of session.pending.values()) finish(null);
+        for (const entry of session.pending.values()) entry.finish(null);
       });
-      ws.on('message',(data,binary)=>{
+      ws.on('message',async(data,binary)=>{
         try {
           if (binary) throw Error();
           const msg=JSON.parse(data);
           if (!authenticated) {
-            if (Date.now()>deadline || msg.type!=='auth' || msg.payer!==payer || typeof msg.signature!=='string' || msg.signature.length!==88) throw Error();
-            const publicKey=createPublicKey({key:Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),keybytes(payer)]),type:'spki',format:'der'});
-            const proof=Buffer.concat([Buffer.from([255]),Buffer.from(['NeiroPayRelay/1',origin,payer,nonce].join('\n'))]);
-            if (!verify(null,proof,publicKey,Buffer.from(msg.signature,'base64'))) throw Error();
+            if (authenticating || Date.now()>deadline || msg.type!=='auth') throw Error();
+            authenticating=true;
+            if (target.node) {
+              if (!nodeAuth(msg,target,nonce)) throw Error();
+              if (!publicEnrollment && !operators.has(msg.payer)) throw Error();
+              session.scope=nonce;
+            } else {
+              if (Date.now()>deadline || msg.type!=='auth' || msg.payer!==payer || typeof msg.signature!=='string' || msg.signature.length!==88) throw Error();
+              const publicKey=createPublicKey({key:Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),keybytes(payer)]),type:'spki',format:'der'});
+              const proof=Buffer.concat([Buffer.from([255]),Buffer.from(['NeiroPayRelay/1',origin,payer,nonce].join('\n'))]);
+              if (!verify(null,proof,publicKey,Buffer.from(msg.signature,'base64'))) throw Error();
+            }
+            if (Date.now()>deadline || ws.readyState!==1) throw Error();
+            if (!sessions.has(sessionKey) && sessions.size>=MAX_AUTH_SESSIONS) throw Error();
+            session.payer=msg.payer;
             clearTimeout(timer);
+            releaseUnauth();
             authenticated=true;
             session.payments=msg.payments===true;
             session.operatorProof=msg.operatorProof===true;
-            const prev=sessions.get(payer);
+            const prev=sessions.get(sessionKey);
             if (prev) {
-              listing.invalidate(payer);
+              listing.invalidate(prev.payer);
               prev.ws.terminate();
             }
-            sessions.set(payer,session);
+            sessions.set(sessionKey,session);
             return ws.send(JSON.stringify({type:'ready'}));
           }
-          if (sessions.get(payer)!==session || msg.type!=='reply') throw Error();
-          session.pending.get(msg.ticket)?.(msg.body);
+          if (sessions.get(sessionKey)!==session || msg.type!=='reply') throw Error();
+          const entry=session.pending.get(msg.ticket);
+          if (entry) {
+            if (Buffer.byteLength(data)>entry.maxResponseBytes) entry.finish({__oversize:true});
+            else entry.finish(msg.body);
+          }
         } catch {ws.close(1008,'Message rejected');}
       });
       ws.send(JSON.stringify({type:'challenge',nonce}));

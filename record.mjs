@@ -37,16 +37,23 @@ export function verifyAttestation(operator,message,signature) {
   if(sig.length!==64||little(sig.subarray(32))>=L||!validPointEncoding(pub)||!validPointEncoding(sig.subarray(0,32)))return false;
   return verify(null,message,createPublicKey({key:Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),pub]),format:'der',type:'spki'}),sig);
 }
-export function recordAddress(operator) {
+export function nodeSeed(node) {
+  const raw=keybytes(node);
+  assert.equal(keystring(raw),node,'canonical node key');
+  assert.ok(validPointEncoding(raw),'invalid node key');
+  return createHash('sha256').update('npn-node-v7:').update(raw).digest('hex').slice(0,32);
+}
+export function recordAddress(operator,node=undefined) {
+  const seed=node===undefined ? SEED : nodeSeed(node);
   return keystring(createHash('sha256').update(Buffer.concat([
-    keybytes(operator),Buffer.from(SEED),keybytes(PROGRAM)
+    keybytes(operator),Buffer.from(seed),keybytes(PROGRAM)
   ])).digest());
 }
 // Authenticates an operator-signed SPL Record listing bound to exact terms,
 // derived record address and expected network. No 48-hour block-anchor TTL is
 // required: live availability, SOL capacity and fee terms are verified directly
 // against Solana RPC and stock Kora (getConfig / getPayerSigner / quote).
-// Accepts publish-once persistent v6 listings and existing signed v5 listings.
+// V7 binds an installation to its payer. V5/v6 keep the original wallet seed.
 export function readRecord(record,account,expectedGenesis) {
   assert.ok(account && account.owner===PROGRAM && account.executable===false,'owner/account');
   assert.equal(account.data?.[1],'base64','encoding');
@@ -54,7 +61,6 @@ export function readRecord(record,account,expectedGenesis) {
   assert.equal(data.length,733,'size');
   assert.equal(data[0],1,'record version');
   const authority=keystring(data.subarray(1,33));
-  assert.equal(record,recordAddress(authority),'seeded address');
   assert.equal(data.subarray(33,41).toString(),MAGIC,'format');
   const length=data.readUInt16LE(41),end=43+length;
   assert.ok(length>0 && end+64<=data.length,'signed body length; unsigned listings unsupported');
@@ -62,11 +68,16 @@ export function readRecord(record,account,expectedGenesis) {
   const bytes=data.subarray(43,end),sig=data.subarray(end,end+64);
   assert.ok(verifyAttestation(authority,attestationMessage(record,expectedGenesis,bytes),sig),'invalid operator attestation');
   const body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
-  assert.ok(body.v===6 || body.v===5,'signed schema; v5 or v6 required');
-  const expectedKeys=body.v===6
+  assert.ok([5,6,7].includes(body.v),'unsupported signed schema');
+  const expectedKeys=body.v!==5
     ? ['genesis','mint','operator','oracle','payment','price','url','v']
     : ['anchor_blockhash','anchor_slot','genesis','mint','operator','oracle','payment','price','url','v'];
-  assert.deepEqual(Object.keys(body).sort(),expectedKeys,'signed fields');
+  if (body.v===7) {
+    expectedKeys.push('node');
+    assert.notEqual(body.node,authority,'separate installation key required');
+  }
+  assert.deepEqual(Object.keys(body).sort(),expectedKeys.sort(),'signed fields');
+  assert.equal(record,recordAddress(authority,body.node),'seeded address');
   if(body.v===5) {
     assert.ok(Number.isSafeInteger(body.anchor_slot) && body.anchor_slot>=0,'anchor_slot integer');
     keybytes(body.anchor_blockhash);
@@ -77,7 +88,11 @@ export function readRecord(record,account,expectedGenesis) {
   validatePrice(body.price);
   keybytes(body.payment); keybytes(expectedGenesis);
   const url=new URL(body.url);
-  assert.ok((url.protocol==='https:' || body.url==='http://127.0.0.1:18080/') &&
+  if (body.v===7 && url.pathname.startsWith('/n/')) {
+    assert.equal(url.pathname,'/n/'+body.node,'node URL mismatch');
+  }
+  const allowTestLoopback=typeof process!=='undefined' && process.env?.NPN_ALLOW_TEST_LOOPBACK_URL==='1';
+  assert.ok((url.protocol==='https:' || (allowTestLoopback && body.url==='http://127.0.0.1:18080/')) &&
     !url.username && !url.password && !url.search && !url.hash,'public URL');
   assert.equal(url.href,body.url,'normalized URL');
   return body;

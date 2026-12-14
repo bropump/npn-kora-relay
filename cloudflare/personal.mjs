@@ -1,6 +1,21 @@
-import common, {OperatorRelay as BaseRelay,personalHostname} from './worker.mjs';
+import common, {OperatorRelay as BaseRelay,personalHostname,rateLimitKey} from './worker.mjs';
 import {nodeRoute} from '../relay-v2.mjs';
 import {keybytes} from '../record.mjs';
+
+function timingSafeHexEqual(actualBytes, expectedHex) {
+  if (typeof expectedHex !== 'string' || !/^[a-f0-9]{64}$/.test(expectedHex) || actualBytes.length !== 32) return false;
+  const expected = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) expected[i] = parseInt(expectedHex.slice(i * 2, i * 2 + 2), 16);
+  if (typeof crypto.subtle?.timingSafeEqual === 'function') return crypto.subtle.timingSafeEqual(actualBytes, expected);
+  let diff = 0;
+  for (let i = 0; i < 32; i++) diff |= actualBytes[i] ^ expected[i];
+  return diff === 0;
+}
+
+function pairRateKey(req) {
+  const ip = req.headers.get('CF-Connecting-IP')?.trim();
+  return ip ? `pair:${ip}` : 'pair:unidentified';
+}
 
 // Only the checked Worker above owns this binding. Objects still verify the wallet signature.
 export class OperatorRelay extends BaseRelay {
@@ -109,7 +124,7 @@ const b=document.getElementById('copy');b.hidden=false;b.onclick=async()=>{try{a
     const owner = env.OWNER.get(env.OWNER.idFromName('owner'));
     if (setupHost && url.pathname === '/pair' && req.method === 'POST') {
       if (env.OWNER_NODE || env.OWNER_WALLET) return reply({error:'This deployment is already paired'},409);
-      if (!(await env.LIMIT.limit({key:'pair:'+req.headers.get('CF-Connecting-IP')})).success)
+      if (!(await env.LIMIT.limit({key:pairRateKey(req)})).success)
         return reply({error:'Try again shortly'},429);
       const node=req.headers.get('NPN-Node');
       const payer=req.headers.get('NPN-Operator') || '';
@@ -118,14 +133,13 @@ const b=document.getElementById('copy');b.hidden=false;b.onclick=async()=>{try{a
       if (!code || !env.PAIR_UNTIL || Date.now() >= Number(env.PAIR_UNTIL))
         return reply({error:'Setup link expired. Deploy again for a new link.'},403);
       const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(code)));
-      const hex = Array.from(hash, byte=>byte.toString(16).padStart(2,'0')).join('');
-      if (hex !== env.PAIR_HASH) return reply({error:'Invalid setup link'},403);
+      if (!timingSafeHexEqual(hash, env.PAIR_HASH)) return reply({error:'Invalid setup link'},403);
       if (node) return owner.fetch('https://owner.internal/v2/pair',{method:'POST',body:JSON.stringify({node})});
       return owner.fetch('https://owner.internal/',{method:'POST',body:payer});
     }
     const target=nodeRoute(url.pathname,url.origin);
     if (target) {
-      if (!(await env.LIMIT.limit({key:'edge:'+req.headers.get('CF-Connecting-IP')})).success)
+      if (!(await env.LIMIT.limit({key:rateLimitKey(req,'edge')})).success)
         return reply({error:'Try again shortly'},429);
       if (env.OWNER_NODE && env.OWNER_NODE!==target.node) return reply({error:'Unknown node'},404);
       const binding=await owner.fetch('https://owner.internal/v2/status');
@@ -134,13 +148,13 @@ const b=document.getElementById('copy');b.hidden=false;b.onclick=async()=>{try{a
       if (node!==target.node) {
         if (node || !wallet) return reply({error:'Unknown node'},404);
         const socket=target.connect && req.method==='GET' && req.headers.get('Upgrade')?.toLowerCase()==='websocket';
-        if (!socket) return reply({protocol:'npn-relay/2',node:target.node,requiresLegacyWallet:wallet},409);
+        if (!socket) return reply({protocol:'npn-relay/2',node:target.node,listingVersion:7,requiresLegacyMigration:true},409);
       }
       return common.fetch(req,{...env,PERSONAL:true,ADMISSION:'wallet',LIMIT:undefined});
     }
     const match = /^\/(?:connect\/)?([1-9A-HJ-NP-Za-km-z]{32,44})\/?$/.exec(url.pathname);
     if (!match) return reply({error:'Unknown route'},404);
-    if (!(await env.LIMIT.limit({key:'edge:'+req.headers.get('CF-Connecting-IP')})).success)
+    if (!(await env.LIMIT.limit({key:rateLimitKey(req,'edge')})).success)
       return reply({error:'Try again shortly'},429);
     if (env.OWNER_WALLET && match[1] !== env.OWNER_WALLET) return reply({error:'Unknown operator'},404);
     const binding = env.OWNER_WALLET

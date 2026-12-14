@@ -19,13 +19,13 @@ const node=key(), otherNode=key(), original=key(), second=key();
 const urlFor=node=>origin+'/n/'+node.address;
 const genesis='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
 const listings=new Map();
-function makeListing(wallet,url) {
+function makeListing(wallet,url,device) {
   const payer=wallet.address;
-  const terms=Buffer.from(JSON.stringify({v:6,operator:payer,payment:payer,url,mint:MINT,genesis,oracle:'Jupiter',price:{type:'free'}}));
+  const terms=Buffer.from(JSON.stringify({v:device?7:6,node:device?.address,operator:payer,payment:payer,url,mint:MINT,genesis,oracle:'Jupiter',price:{type:'free'}}));
   const bytes=Buffer.alloc(733);
   bytes[0]=1;keybytes(payer).copy(bytes,1);bytes.write('NEIRO069',33);
   bytes.writeUInt16LE(terms.length,41);terms.copy(bytes,43);
-  sign(null,attestationMessage(recordAddress(payer),genesis,terms),wallet.privateKey).copy(bytes,43+terms.length);
+  sign(null,attestationMessage(recordAddress(payer,device?.address),genesis,terms),wallet.privateKey).copy(bytes,43+terms.length);
   return {owner:PROGRAM,executable:false,lamports:5992560,data:[bytes.toString('base64'),'base64']};
 }
 const code='ab'.repeat(32);
@@ -41,7 +41,7 @@ async function runtime(vars={}) {
     durableObjectsPersist:storage,ratelimits:{LIMIT:{namespace_id:'883024',simple:{limit:120,period:60}}},
     outboundService:async req=>{
       assert.equal(req.url,'https://rpc.invalid/');assert.ok(managed);const body=await req.json();
-      const result=body.method==='getGenesisHash'?genesis:{context:{slot:1},value:listings.get(body.params[0])||null};
+      const result=body.method==='getGenesisHash'?genesis:{context:{slot:1},value:body.method==='getMultipleAccounts' ? body.params[0].map(address=>listings.get(address)??null) : listings.get(body.params[0])??null};
       return Response.json({jsonrpc:'2.0',id:body.id,result});
     }};
   const instance=new Miniflare({...convertV4MiniflareOptions(options),resourcePersistencePath:storage});
@@ -74,7 +74,9 @@ async function auth(node,wallet,{validWallet=true,validNode=true,legacy=false,pr
       } else if (msg.type==='ready') done('ready');
       else if (msg.type==='request') {
         if (ws===oldSocket && msg.body.method==='getConfig' && receivedLegacyRequest) {receivedLegacyRequest();return;}
-        const result=msg.body.method==='npnReadListing' ? listings.get(recordAddress(wallet.address))||null : wallet.address;
+        const result=msg.body.method==='npnReadListing'
+          ? listings.get(recordAddress(wallet.address,node.address)) ?? listings.get(recordAddress(wallet.address)) ?? null
+          : wallet.address;
         ws.send(JSON.stringify({type:'reply',ticket:msg.ticket,body:{jsonrpc:'2.0',id:msg.body.id,result}}));
       }
     });
@@ -98,7 +100,10 @@ try {
     assert.equal(await auth(node,original,{legacy:true}),'ready');
     assert.equal((await call(origin+'/'+original.address)).result,original.address);
     assert.equal((await mf.dispatchFetch(urlFor(node))).status,409);
-    assert.equal((await (await mf.dispatchFetch(urlFor(node))).json()).requiresLegacyWallet,original.address);
+    const migration=await (await mf.dispatchFetch(urlFor(node))).json();
+    assert.equal(migration.requiresLegacyWallet,undefined);
+    assert.equal(migration.requiresLegacyMigration,true);
+    assert.equal(migration.listingVersion,7);
     assert.equal(await auth(node,original,{probe:true}),'probed');
     assert.equal(await auth(node,second),'closed');
     assert.equal((await pair(node)).status,409);
@@ -119,7 +124,7 @@ try {
     assert.equal((await pair(otherNode)).status,409);
   }
   assert.equal(await auth(node,original),'ready');
-  assert.deepEqual(await(await mf.dispatchFetch(urlFor(node))).json(),{protocol:'npn-relay/2',node:node.address});
+  assert.deepEqual(await(await mf.dispatchFetch(urlFor(node))).json(),{protocol:'npn-relay/2',node:node.address,listingVersion:7});
   assert.equal(await auth(node,second,{validWallet:false}),'closed');
   assert.equal(await auth(node,second,{validNode:false}),'closed');
   assert.equal((await call(urlFor(node))).result,original.address);
@@ -143,6 +148,35 @@ try {
   }
   listings.set(recordAddress(original.address),makeListing(original,urlFor(node)));
   assert.equal((await call(urlFor(node),'estimateTransactionFee')).result,original.address);
+  if (managed) {
+    // Sharing a payer must neither disconnect a sibling nor reuse its verified listing.
+    assert.equal(await auth(otherNode,original),'ready');
+    assert.equal((await call(urlFor(otherNode))).result,original.address);
+    assert.equal((await call(urlFor(node))).result,original.address);
+    const unlistedQuote=await call(urlFor(otherNode),'estimateTransactionFee');
+    assert.equal(unlistedQuote.status,404);
+    assert.equal(unlistedQuote.error,'No active mainnet listing');
+    assert.equal((await call(urlFor(node),'estimateTransactionFee')).result,original.address);
+    const sibling=recordAddress(original.address,otherNode.address);
+    listings.set(sibling,makeListing(original,urlFor(otherNode),otherNode));
+    for (const method of ['estimateTransactionFee','signAndSendTransaction']) {
+      const results=await Promise.all([node,otherNode].map(device=>call(urlFor(device),method)));
+      assert.deepEqual(results.map(r=>r.result),[original.address,original.address]);
+    }
+    listings.delete(sibling);
+    assert.equal(await auth(otherNode,original),'ready');
+    assert.equal((await call(urlFor(otherNode),'estimateTransactionFee')).status,404);
+    assert.equal((await call(urlFor(node),'estimateTransactionFee')).result,original.address);
+  }
+  const deviceRecord=recordAddress(original.address,node.address);
+  listings.delete(recordAddress(original.address));
+  listings.set(deviceRecord,makeListing(original,urlFor(node),node));
+  assert.equal(await auth(node,original),'ready');
+  assert.equal((await call(urlFor(node),'estimateTransactionFee')).result,original.address);
+  listings.set(deviceRecord,makeListing(original,urlFor(otherNode),node));
+  assert.equal(await auth(node,original),'ready');
+  assert.equal((await call(urlFor(node),'estimateTransactionFee')).status,404);
+  listings.delete(deviceRecord);
   assert.equal(await auth(node,second),'ready');
   assert.equal((await call(urlFor(node))).result,second.address);
   assert.equal((await call(urlFor(node),'estimateTransactionFee')).status,404,'old payer cache reused');

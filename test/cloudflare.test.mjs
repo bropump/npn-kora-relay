@@ -16,6 +16,17 @@ registerHooks({resolve(specifier,context,next) {
 
 const {default:worker,OperatorRelay,isListed,invalidateListing,resetListingCache}=await import('../cloudflare/worker.mjs');
 
+test('a legacy-only registry preserves routing without offering device enrollment',async()=>{
+  const keys=generateKeyPairSync('ed25519');
+  const node=keystring(keys.publicKey.export({format:'der',type:'spki'}).subarray(-32));
+  const url=origin+'/n/'+node;
+  const env={PUBLIC_HOST:host,ADMISSION:'wallet',REGISTRY:{publicListed:async(p,u)=>p===payer && u===url}};
+  const metadata=await worker.fetch(new Request(url),env);
+  assert.equal((await metadata.json()).listingVersion,6);
+  assert.equal(await isListed(env,payer,url),true);
+  resetListingCache();
+});
+
 const {privateKey,publicKey}=generateKeyPairSync('ed25519');
 const payer=keystring(publicKey.export({format:'der',type:'spki'}).subarray(-32));
 const host='relay.neiropay.com';
@@ -275,4 +286,107 @@ test('a personal Worker serves its bound public domain with a wallet socket and 
     assert.equal((await get(src+'/'+payer,spoof)).status,404,src);
   assert.equal((await get(customUrl+'?host=pay.operator-zone.net')).status,404);
   assert.equal((await personal.fetch(new Request(custom+'/pair',{method:'POST'}),env)).status,404);
+});
+
+test('security hardening: unauth WS cap, inFlight TOCTOU, bootstrap limits, record loopback guard, personal 409 non-leak, and clientIP trustProxy', async t => {
+  const {readRecord} = await import('../record.mjs');
+  const {clientIP} = await import('../http.mjs');
+  const {default:personal, PersonalOwner} = await import('../cloudflare/personal.mjs');
+
+  // 1. http.mjs ignores spoofed x-real-ip unless trustProxy is enabled
+  const fakeReq = {headers:{'x-real-ip':'1.2.3.4'}, socket:{remoteAddress:'127.0.0.1'}};
+  assert.equal(clientIP(fakeReq, false), '127.0.0.1');
+  assert.equal(clientIP(fakeReq, true), '1.2.3.4');
+
+  // 2. record.mjs rejects http://127.0.0.1:18080/ by default
+  const loopbackAcc = makeAccount({url:'http://127.0.0.1:18080/'});
+  assert.throws(() => readRecord(address, loopbackAcc, genesis), /public URL/);
+
+  // 3. OperatorRelay: unauth sockets capped at 4, active ready socket excluded from cap & never evicted,
+  //    and unauth socket close does not invalidate active listing cache.
+  resetListingCache();
+  let rpcCount = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    await new Promise(r => setTimeout(r, 30));
+    const b = JSON.parse(opts.body);
+    if (b.method === 'getGenesisHash') return Response.json({jsonrpc:'2.0', id:1, result:genesis});
+    rpcCount++;
+    return Response.json({jsonrpc:'2.0', id:1, result:{context:{slot:101}, value:makeAccount()}});
+  });
+  const readyAtt = {ready:true, payments:true, operatorProof:false, payer, publicUrl};
+  const unauthAtt = {ready:false, until:Date.now() + 8000, payer, publicUrl};
+  const activeWs = {
+    readyState:1,
+    deserializeAttachment:()=>readyAtt,
+    serializeAttachment:()=>{},
+    send(raw) {
+      const m = JSON.parse(raw);
+      const result = m.body.method === 'getVersion' && m.body.params?.huge ? 'x'.repeat(10_000) : 'ok';
+      relay.webSocketMessage(activeWs, JSON.stringify({type:'reply', ticket:m.ticket, body:{jsonrpc:'2.0', id:m.body.id, result}}));
+    },
+    close(){ throw Error('active socket must not be evicted by unauth'); },
+  };
+  const unauthSockets = Array.from({length:4}, () => ({
+    readyState:1,
+    deserializeAttachment:()=>unauthAtt,
+    close(){},
+  }));
+  const env = {PUBLIC_HOST:host, ADMISSION:'wallet', LISTING_CACHE_MS:'5000', REGISTRY_RPC:'https://primary.invalid'};
+  const relay = new OperatorRelay({
+    getWebSockets:()=>[activeWs, ...unauthSockets],
+    storage:{getAlarm:async()=>null, setAlarm:async()=>{}},
+  }, env);
+
+  // 5th unauth upgrade is rejected with 429 while active ready socket remains unaffected
+  const upgradeRes = await relay.fetch(new Request(origin + '/connect/' + payer, {method:'GET', headers:{Upgrade:'websocket'}}));
+  assert.equal(upgradeRes.status, 429);
+
+  // inFlight TOCTOU: 16 concurrent requests while isListed awaits -> at most 12 allowed, 4 immediately get 429
+  const burst = await Promise.all(Array.from({length:16}, (_, i) =>
+    relay.fetch(new Request(publicUrl, {method:'POST', body:JSON.stringify({jsonrpc:'2.0', id:i+1, method:'liveness'})}))
+  ));
+  assert.equal(burst.filter(r => r.status === 200).length, 12);
+  assert.equal(burst.filter(r => r.status === 429).length, 4);
+  assert.equal(relay.inFlight, 0);
+  assert.equal(rpcCount, 1);
+
+  // Closing an unauth socket must NOT invalidate the active operator's listing cache
+  relay.webSocketClose(unauthSockets[0]);
+  const cachedAfterUnauthClose = await relay.fetch(new Request(publicUrl, {method:'POST', body:JSON.stringify({jsonrpc:'2.0', id:99, method:'liveness'})}));
+  assert.equal(cachedAfterUnauthClose.status, 200);
+  assert.equal(rpcCount, 1);
+
+  // Bootstrap request size (>1024 B) rejected with 413
+  const bigBoot = await relay.fetch(new Request(publicUrl, {
+    method:'POST',
+    body:JSON.stringify({jsonrpc:'2.0', id:200, method:'getVersion', params:{pad:'a'.repeat(1200)}}),
+  }));
+  assert.equal(bigBoot.status, 413);
+
+  // Bootstrap oversized response (>8192 B) rejected with 502
+  const hugeBootReply = await relay.fetch(new Request(publicUrl, {
+    method:'POST',
+    body:JSON.stringify({jsonrpc:'2.0', id:201, method:'getVersion', params:{huge:true}}),
+  }));
+  assert.equal(hugeBootReply.status, 502);
+
+  // 4. personal.mjs: missing CF-Connecting-IP never collapses to edge:null, and 409 does not leak requiresLegacyWallet
+  const storage = new Map();
+  storage.transaction = fn => fn(storage);
+  storage.put = storage.set.bind(storage);
+  storage.set('owner', payer);
+  const ownerObj = new PersonalOwner({storage});
+  const seenKeys = [];
+  const pEnv = {
+    OWNER:{idFromName:()=>1, get:()=>({fetch:(u, o) => ownerObj.fetch(new Request(u, o))})},
+    LIMIT:{limit:async ({key}) => { seenKeys.push(key); return {success:true}; }},
+  };
+  const someNode = keystring(generateKeyPairSync('ed25519').publicKey.export({format:'der', type:'spki'}).subarray(-32));
+  const res409 = await personal.fetch(new Request('https://npn-personal.alice.workers.dev/n/' + someNode), pEnv);
+  assert.equal(res409.status, 409);
+  const body409 = await res409.json();
+  assert.equal(body409.requiresLegacyWallet, undefined);
+  assert.equal(body409.requiresLegacyMigration, true);
+  assert.ok(seenKeys.length === 1 && !seenKeys[0].includes('null'), 'rate limit key must not contain null: ' + seenKeys[0]);
+  resetListingCache();
 });

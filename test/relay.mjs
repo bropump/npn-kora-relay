@@ -25,7 +25,7 @@ const relay=createRelay({PUBLIC_HOST:host,OPERATORS:[a.addr,b.addr].join(','),RE
     const r=JSON.parse(opts.body);
     if(r.method==='getGenesisHash') genesisCalls++;
     else if(r.method==='getAccountInfo') accountCalls++;
-    return Response.json({jsonrpc:'2.0',id:r.id,result:r.method==='getGenesisHash'?genesis:{context:{slot:1234},value:listed?record:null}});
+    return Response.json({jsonrpc:'2.0',id:r.id,result:r.method==='getGenesisHash'?genesis:{context:{slot:1234},value:r.method==='getMultipleAccounts'?[null,listed?record:null]:listed?record:null}});
   });
 const port=await listen(relay);
 const clients=[];
@@ -110,6 +110,36 @@ try{
   assert.equal((await call(a.addr,'signTransaction')).body.error.code,-32601);
   assert.equal(genesisCalls,1,'getGenesisHash cached across entire relay session');
 
+  // An installation can switch wallet while a legacy wallet URL stays online.
+  const nodePath='n/'+third.addr;
+  async function connectNode(wallet,nodeKey=third,walletKey=wallet) {
+    const ws=socket(nodePath);
+    const [frame]=await once(ws,'message');
+    const nonce=JSON.parse(frame).nonce;
+    const message=Buffer.concat([Buffer.from([255]),Buffer.from(['NPN-Relay/2',origin,third.addr,wallet.addr,nonce].join('\n'))]);
+    const sig=who=>sign(null,message,who.privateKey).toString('base64');
+    const result=new Promise(resolve=>{
+      ws.once('message',data=>resolve(JSON.parse(data).type));
+      ws.once('close',()=>resolve('closed'));
+    });
+    ws.send(JSON.stringify({type:'auth',node:third.addr,payer:wallet.addr,nodeSignature:sig(nodeKey),walletSignature:sig(walletKey)}));
+    const status=await result;
+    if (status==='ready') ws.on('message',raw=>{
+      const msg=JSON.parse(raw);
+      ws.send(JSON.stringify({type:'reply',ticket:msg.ticket,body:{jsonrpc:'2.0',id:msg.body.id,result:wallet.addr}}));
+    });
+    return status;
+  }
+  assert.equal(await connectNode(a),'ready');
+  assert.equal((await call(nodePath,'getPayerSigner')).body.result,a.addr);
+  assert.equal((await call(nodePath,'estimateTransactionFee')).status,404,'wallet-path listing must not authorize node URL');
+  assert.equal(await connectNode(b,a),'closed');
+  assert.equal(await connectNode(b,third,a),'closed');
+  assert.equal((await call(nodePath,'getPayerSigner')).body.result,a.addr);
+  assert.equal(await connectNode(b),'ready');
+  assert.equal((await call(nodePath,'getPayerSigner')).body.result,b.addr);
+  assert.equal((await call(nodePath,'estimateTransactionFee')).status,404);
+  console.log('PASS stable self-hosted node reauthorizes wallet, rejects wrong signer, verifies exact listing URL');
   console.log('PASS relay admission, wallet proof, 0-idle RPC, genesis cache, in-flight coalescing, TTL cache, instant replacement invalidation and sponsorship policy');
 }finally{
   for(const client of clients) client.terminate();

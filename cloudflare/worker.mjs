@@ -1,16 +1,34 @@
 import {nodeRoute,nodeAuth} from '../relay-v2.mjs';
 import {DurableObject} from 'cloudflare:workers';
-import {keybytes,readRecord,recordAddress} from '../record.mjs';
+import {keybytes} from '../record.mjs';
+import {listingQuery,matchesListing,matchesAccount} from '../listing.mjs';
 
 const GENESIS='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
 const DEFAULT_LISTING_CACHE_MS=60_000;
 const STALE_GRACE_MS=120_000;
 const GENESIS_CACHE_MS=3_600_000;
 const MAX_RPC_BYTES=65_536;
+const MAX_UNAUTH_SOCKETS=4;
+const MAX_IN_FLIGHT=12;
+const READ_RPC_TIMEOUT_MS=15_000;
+const SEND_RPC_TIMEOUT_MS=45_000;
+const MAX_BOOTSTRAP_REQ_BYTES=1_024;
+const MAX_BOOTSTRAP_RES_BYTES=8_192;
+const MAX_BOOTSTRAP_PER_MIN=30;
+const MAX_WS_MESSAGE_BYTES=262_144;
 const enc=new TextEncoder();
 const dec=new TextDecoder();
 const bootstrap=new Set(['npnOperatorProof','getPayerSigner','getConfig','getVersion']);
-const methods=new Set([...bootstrap,'signTransaction','signAndSendTransaction','getBlockhash','getSupportedTokens','estimateTransactionFee','liveness']);
+const sendMethods=new Set(['signAndSendTransaction','signTransactionIfPaid']);
+const paymentMethods=new Set(['signTransaction','signAndSendTransaction','signTransactionIfPaid']);
+const methods=new Set([...bootstrap,...paymentMethods,'getBlockhash','getSupportedTokens','estimateTransactionFee','liveness']);
+
+export function rateLimitKey(req,prefix='') {
+  const ip=req.headers.get('CF-Connecting-IP')?.trim();
+  if (ip) return prefix ? `${prefix}:${ip}` : ip;
+  const fallback=req.headers.get('cf-ray')?.trim() || crypto.randomUUID();
+  return prefix ? `${prefix}:anon:${fallback}` : `anon:${fallback}`;
+}
 
 const SEC_HEADERS={
   'cache-control':'no-store',
@@ -57,6 +75,16 @@ function parseRpcEndpoints(raw) {
   }
   if (!valid.length) throw Error('Configure HTTPS REGISTRY_RPC');
   return valid;
+}
+
+function supportsDeviceListings(env) {
+  if (env.PERSONAL) return true;
+  try {
+    parseRpcEndpoints(env.TRITON_MAINNET_RPC || env.REGISTRY_RPC);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function readBoundedBytes(stream,limit) {
@@ -134,7 +162,8 @@ export async function isListed(env,payer,publicUrl,fetcher=fetch,session='') {
     let lastError;
 
     // 1. Prefer private Cloudflare Service Binding (paid Triton mainnet RPC, zero public 429s)
-    if (env.REGISTRY?.publicListed) {
+    const query=listingQuery(payer,publicUrl);
+    if (env.REGISTRY?.publicListed && (query.addresses.length===1 || !supportsDeviceListings(env))) {
       try {
         const ok=(await env.REGISTRY.publicListed(payer,publicUrl))===true;
         if (ok) storePositive(); else listingCache.delete(key);
@@ -146,24 +175,11 @@ export async function isListed(env,payer,publicUrl,fetcher=fetch,session='') {
 
     // 2. Configured HTTPS Solana mainnet RPC (e.g. Triton via REGISTRY_RPC / TRITON_MAINNET_RPC secret)
     const endpoints=parseRpcEndpoints(env.TRITON_MAINNET_RPC || env.REGISTRY_RPC);
-    const address=recordAddress(payer);
     for (const endpoint of endpoints) {
       try {
         await ensureGenesis(endpoint,fetcher);
-        const result=await rpcCall(endpoint,'getAccountInfo',[address,{commitment:'finalized',encoding:'base64'}],fetcher);
-        if (!Number.isSafeInteger(result?.context?.slot) || !Object.hasOwn(result,'value')) throw Error('Incomplete registry response');
-        const account=result.value;
-        if (!account || !Number.isSafeInteger(account.lamports) || account.lamports<=0) {
-          listingCache.delete(key);
-          return false;
-        }
-        let ok=false;
-        try {
-          const listing=readRecord(address,account,GENESIS);
-          ok=listing.operator===payer && listing.payment===payer && listing.url===publicUrl;
-        } catch {
-          ok=false;
-        }
+        const result=await rpcCall(endpoint,query.method,query.params,fetcher);
+        const ok=matchesListing(query,result,GENESIS,payer,publicUrl);
         if (ok) storePositive(); else listingCache.delete(key);
         return ok;
       } catch (err) {
@@ -173,7 +189,7 @@ export async function isListed(env,payer,publicUrl,fetcher=fetch,session='') {
 
     // 3. Stale-while-revalidate grace ONLY for transient RPC transport/429/5xx errors
     //    when this operator already had a verified positive listing (never for confirmed removals).
-    if (cached && cached.staleUntil>Date.now()) {
+    if (query.addresses.length===1 && cached && cached.staleUntil>Date.now()) {
       console.warn('Registry RPC transient failure; serving positive listing within grace window');
       return true;
     }
@@ -232,7 +248,9 @@ export default {
       catch { return json({error:'Configure the REGISTRY_RPC secret in Cloudflare'},503); }
       return json({protocol:'npn-relay/1',operator:target.payer});
     }
-    if (target.node && req.method==='GET' && !target.connect) return json({protocol:'npn-relay/2',node:target.node});
+    if (target.node && req.method==='GET' && !target.connect) {
+      return json({protocol:'npn-relay/2',node:target.node,listingVersion:supportsDeviceListings(env) ? 7 : 6});
+    }
     if (req.method==='OPTIONS' && !target.connect) {
       return new Response(null,{status:204,headers:{
         'access-control-allow-origin':'*',
@@ -243,8 +261,7 @@ export default {
     const isSocket=target.connect && req.method==='GET' && req.headers.get('Upgrade')?.toLowerCase()==='websocket';
     if (!isSocket && (target.connect || req.method!=='POST')) return json({error:'Unknown route'},404);
     if (env.LIMIT) {
-      const ip=req.headers.get('CF-Connecting-IP')||'unknown';
-      if (!(await env.LIMIT.limit({key:ip})).success) return json({error:'Rate limited'},429);
+      if (!(await env.LIMIT.limit({key:rateLimitKey(req,'edge')})).success) return json({error:'Rate limited'},429);
     }
     return env.RELAY.get(env.RELAY.idFromName(target.sessionKey || target.payer)).fetch(req);
   },
@@ -254,6 +271,9 @@ export class OperatorRelay extends DurableObject {
   constructor(ctx,env) {
     super(ctx,env);
     this.pending=new Map();
+    this.inFlight=0;
+    this.bootstrapWindowEnd=0;
+    this.bootstrapCount=0;
     this.activeWs=null;
     this.activeAttachment=null;
   }
@@ -282,13 +302,14 @@ export class OperatorRelay extends DurableObject {
 
     if (target.connect && req.method==='GET' && req.headers.get('Upgrade')?.toLowerCase()==='websocket') {
       const now=Date.now();
-      let openCount=0;
+      let unauthCount=0;
       for (const w of this.ctx.getWebSockets()) {
         const d=w.deserializeAttachment();
-        if (!d?.ready && now>(d?.until||0)) { w.close(1008,'Expired'); continue; }
-        if (w.readyState===1) openCount++;
+        if (d?.ready) continue;
+        if (now>(d?.until||0)) { w.close(1008,'Expired'); continue; }
+        if (w.readyState===1) unauthCount++;
       }
-      if (openCount>=12) return json({error:'Busy'},429);
+      if (unauthCount>=MAX_UNAUTH_SOCKETS) return json({error:'Busy'},429);
       const pair=new WebSocketPair();
       const ws=pair[1];
       this.ctx.acceptWebSocket(ws);
@@ -312,16 +333,28 @@ export class OperatorRelay extends DurableObject {
 
     if (req.method!=='POST' || target.connect) return json({error:'Use JSON-RPC POST'},405);
     if (Number(req.headers.get('content-length'))>64_000) return json({error:'Request too large'},413);
-    let body;
+    let raw,body;
     try {
-      const raw=await readBoundedBytes(req.body,64_000);
+      raw=await readBoundedBytes(req.body,64_000);
       body=JSON.parse(dec.decode(raw));
     } catch (err) {
       if (err?.status===413) return json({error:'Request too large'},413);
       return json({error:'Invalid JSON'},400);
     }
-    if (!body || body.jsonrpc!=='2.0' || !methods.has(body.method) || !(Number.isSafeInteger(body.id) || typeof body.id==='string')) {
+    if (!body || Array.isArray(body) || body.jsonrpc!=='2.0' || !methods.has(body.method) || !(Number.isSafeInteger(body.id) || typeof body.id==='string')) {
       return json({jsonrpc:'2.0',id:body?.id??null,error:{code:-32601,message:'Unsupported Kora method'}},400);
+    }
+
+    const isBootstrap=bootstrap.has(body.method);
+    if (isBootstrap) {
+      if (raw.byteLength>MAX_BOOTSTRAP_REQ_BYTES) return json({error:'Bootstrap request too large'},413);
+      const now=Date.now();
+      if (now>=this.bootstrapWindowEnd) {
+        this.bootstrapWindowEnd=now+60_000;
+        this.bootstrapCount=0;
+      }
+      if (this.bootstrapCount>=MAX_BOOTSTRAP_PER_MIN) return json({error:'Bootstrap rate limited'},429);
+      this.bootstrapCount++;
     }
 
     const active=this.getActiveSession(target.publicUrl);
@@ -331,28 +364,34 @@ export class OperatorRelay extends DurableObject {
     if (body.method==='npnOperatorProof' && !attachment.operatorProof) {
       return json({jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Operator proof method unavailable'}});
     }
-    if (this.pending.size>=12) return json({error:'Operator busy'},429);
-
-    if (!bootstrap.has(body.method)) {
-      try {
-        const listed = this.env.PERSONAL
-          ? await this.personalListing(target,ws)
-          : await isListed(this.env,target.payer,target.publicUrl,fetch,attachment.session);
-        if (!listed) {
-          return json({error:'No active mainnet listing'},404);
+    if (this.inFlight>=MAX_IN_FLIGHT) return json({error:'Operator busy'},429);
+    this.inFlight++;
+    try {
+      if (!isBootstrap) {
+        try {
+          const listed = this.env.PERSONAL
+            ? await this.personalListing(target,ws)
+            : await isListed(this.env,target.payer,target.publicUrl,fetch,attachment.session);
+          if (!listed) {
+            return json({error:'No active mainnet listing'},404);
+          }
+        } catch {
+          console.warn('Registry check failed');
+          return json({error:'Unable to verify mainnet listing'},503);
         }
-      } catch (err) {
-        console.warn('Registry check failed',err?.message||err?.name);
-        return json({error:'Unable to verify mainnet listing'},503);
       }
-    }
 
-    if (ws.readyState!==1 || (target.node && this.getActiveSession(target.publicUrl)?.ws!==ws)) return json({error:'Operator disconnected'},503);
-    if ((body.method==='signTransaction' || body.method==='signAndSendTransaction') && !attachment.payments) {
-      return json({jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Public sponsorship is disabled on this operator'}});
-    }
+      if (ws.readyState!==1 || (target.node && this.getActiveSession(target.publicUrl)?.ws!==ws)) return json({error:'Operator disconnected'},503);
+      if (paymentMethods.has(body.method) && !attachment.payments) {
+        return json({jsonrpc:'2.0',id:body.id,error:{code:-32601,message:'Public sponsorship is disabled on this operator'}});
+      }
 
-    return this.forward(ws,body);
+      const timeout=sendMethods.has(body.method) ? SEND_RPC_TIMEOUT_MS : READ_RPC_TIMEOUT_MS;
+      const maxResponseBytes=isBootstrap ? MAX_BOOTSTRAP_RES_BYTES : MAX_WS_MESSAGE_BYTES;
+      return await this.forward(ws,body,timeout,maxResponseBytes);
+    } finally {
+      this.inFlight--;
+    }
   }
 
   async personalListing(target,ws) {
@@ -364,10 +403,9 @@ export class OperatorRelay extends DurableObject {
       const body=await reply.json();
       if (!reply.ok || body.error || !Object.hasOwn(body,'result')) throw Error('Listing unavailable');
       if (body.result===null) return false;
-      const acct=body.result;
-      if (!Number.isSafeInteger(acct.lamports) || acct.lamports<=0) return false;
-      const listing=readRecord(recordAddress(target.payer),acct,GENESIS);
-      return listing.operator===target.payer && listing.payment===target.payer && listing.url===target.publicUrl;
+      const {addresses}=listingQuery(target.payer,target.publicUrl);
+      return addresses.some(address=>
+        matchesAccount(address,body.result,GENESIS,target.payer,target.publicUrl));
     })();
     const entry={ws,publicUrl:target.publicUrl,until:Date.now()+15_000,result};
     this.listingCheck=entry;
@@ -381,31 +419,38 @@ export class OperatorRelay extends DurableObject {
     }
   }
 
-  forward(ws,body,timeout=105_000) {
+  forward(ws,body,timeout=READ_RPC_TIMEOUT_MS,maxResponseBytes=MAX_WS_MESSAGE_BYTES) {
     const ticket=crypto.randomUUID();
     return new Promise(resolve=>{
       const done=reply=>{
         clearTimeout(timer);
         this.pending.delete(ticket);
+        if (reply?.__oversize) {
+          resolve(json({error:'Operator response too large'},502));
+          return;
+        }
         resolve(reply?.jsonrpc==='2.0' && reply.id===body.id
           ? json(reply)
           : json({error:'Operator disconnected or timed out'},503));
       };
       const timer=setTimeout(()=>done(null),timeout);
-      this.pending.set(ticket,{done,ws});
+      this.pending.set(ticket,{done,ws,maxResponseBytes});
       try { ws.send(JSON.stringify({type:'request',ticket,body})); } catch { done(null); }
     });
   }
 
   async webSocketMessage(ws,data) {
     try {
-      if (typeof data!=='string' || data.length>262_144) throw Error();
+      if (typeof data!=='string' || data.length>MAX_WS_MESSAGE_BYTES) throw Error();
       const m=JSON.parse(data);
       // Fast path for replies on the active RAM-cached socket (0 deserializeAttachment calls)
       if (ws===this.activeWs && this.activeAttachment?.ready) {
         if (m.type!=='reply') throw Error();
         const pending=this.pending.get(m.ticket);
-        if (pending?.ws===ws) pending.done(m.body);
+        if (pending?.ws===ws) {
+          if (data.length>pending.maxResponseBytes) pending.done({__oversize:true});
+          else pending.done(m.body);
+        }
         return;
       }
       const d=ws.deserializeAttachment();
@@ -468,7 +513,10 @@ export class OperatorRelay extends DurableObject {
       this.activeWs=ws;
       this.activeAttachment=d;
       const pending=this.pending.get(m.ticket);
-      if (pending?.ws===ws) pending.done(m.body);
+      if (pending?.ws===ws) {
+        if (data.length>pending.maxResponseBytes) pending.done({__oversize:true});
+        else pending.done(m.body);
+      }
     } catch {
       ws.close(1008,'Message rejected');
     }
@@ -488,12 +536,14 @@ export class OperatorRelay extends DurableObject {
   }
 
   webSocketClose(ws) {
-    const payer=(ws===this.activeWs ? this.activeAttachment?.payer : null) || ws.deserializeAttachment?.()?.payer;
+    const att=(ws===this.activeWs ? this.activeAttachment : null) || ws.deserializeAttachment?.();
+    const wasReady=Boolean(att?.ready);
+    const payer=att?.payer;
     if (ws===this.activeWs) {
       this.activeWs=null;
       this.activeAttachment=null;
     }
-    if (payer) invalidateListing(payer);
+    if (wasReady && payer) invalidateListing(payer);
     for (const p of this.pending.values()) if (p.ws===ws) p.done(null);
   }
 
